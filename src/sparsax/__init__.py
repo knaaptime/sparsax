@@ -149,13 +149,33 @@ def _require_x64():
         )
 
 
-def _solve_batched(Ai, Aj, Ax, b, mode):
-    # One FFI call for a whole batch (leading axis 0): Ax is (B, nnz), b is
-    # (B, n[, nrhs]); the C++ handler loops over B reusing the cached analysis.
-    call = jax.ffi.ffi_call(
-        "sparsax_solve_batched_f64", jax.ShapeDtypeStruct(b.shape, b.dtype)
-    )
-    return call(Ai, Aj, Ax, b, mode=np.int64(mode))
+def _coo_args(Ai, Aj, Ax):
+    """The COO triple every public function takes, converted and checked."""
+    _require_x64()
+    Ai = jnp.asarray(Ai, jnp.int32)
+    Aj = jnp.asarray(Aj, jnp.int32)
+    Ax = jnp.asarray(Ax, jnp.float64)
+    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
+        raise ValueError(
+            f"Ai, Aj, Ax must be 1D with equal lengths, got "
+            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
+        )
+    return Ai, Aj, Ax
+
+
+def _rhs_arg(b):
+    b = jnp.asarray(b, jnp.float64)
+    if b.ndim not in (1, 2):
+        raise ValueError(f"b must be 1D or 2D, got shape {b.shape}")
+    return b
+
+
+def _token_arg(token):
+    _require_x64()
+    token = jnp.asarray(token, jnp.int64)
+    if token.shape != (2,):
+        raise ValueError(f"token must be int64[2], got shape {token.shape}")
+    return token
 
 
 def _solve_as_columns(solve, b, n_axis=1):
@@ -221,24 +241,34 @@ def _share_pattern(Ai, Aj, Ai_batched, Aj_batched):
 # batch axis.  Without this, a second level of vmap -- jax.hessian,
 # jacfwd(jacrev(...)), or a user's vmap of a vmap -- reaches the raw batched
 # ffi_call, which has no batching rule.
-_NESTABLE = {}
+def _native(name, shape, dtype=jnp.float64):
+    """The native call ``sparsax_{name}_f64``, whose result has this shape."""
+    return jax.ffi.ffi_call(f"sparsax_{name}_f64", jax.ShapeDtypeStruct(shape, dtype))
 
 
-def _nestable(batched, flag):
-    """``batched(Ai, Aj, Ax, b, flag)`` as a call that supports nested ``vmap``.
+# Each native operation comes as a pair, sparsax_X_f64 and sparsax_X_batched_f64.
+# The builders below wrap a pair in custom_vmap, so that a vmap runs its loop in C++
+# as one call, on several threads, instead of as XLA's per-element dispatch.  They
+# serve all three backends, which differ only in the operation's name, and are cached
+# because JAX recompiles for every new function object.
+#
+# `flag` is the operation's one static option: mode=... for a CHOLMOD solve,
+# trans=... for an LU solve.
 
-    ``Ax`` and ``b`` carry a leading batch axis.  Under another ``vmap`` the
-    outer and existing axes are merged, the same batched handler solves the
-    whole block, and the result is split again -- recursively, so any depth of
-    nesting reduces to one native call.
+
+@functools.cache
+def _batched_solve(name, **flag):
+    """``f(Ai, Aj, Ax, b)`` with a batch axis on ``Ax`` and ``b``; nests under ``vmap``.
+
+    Under another ``vmap`` the outer and existing axes are merged, the same batched
+    handler solves the whole block, and the result is split again -- recursively, so
+    any depth of nesting reduces to one native call.
     """
-    key = (batched, flag)
-    if key in _NESTABLE:
-        return _NESTABLE[key]
+    attrs = {k: np.int64(v) for k, v in flag.items()}
 
     @jax.custom_batching.custom_vmap
     def call(Ai, Aj, Ax, b):
-        return batched(Ai, Aj, Ax, b, flag)
+        return _native(f"{name}_batched", b.shape)(Ai, Aj, Ax, b, **attrs)
 
     @call.def_vmap
     def _call_vmap(axis_size, in_batched, Ai, Aj, Ax, b):
@@ -261,26 +291,50 @@ def _nestable(batched, flag):
         )
         return x.reshape((outer, inner) + x.shape[1:]), True
 
-    _NESTABLE[key] = call
     return call
 
 
-def _matrix_call(target, batched_target, n, element_shape, dtype):
+@functools.cache
+def _solve_call(name, **flag):
+    """``f(Ai, Aj, Ax, b)`` for a native solve.
+
+    Under ``vmap`` over ``b`` alone it stays one call, with the batch as extra columns.
+    """
+    attrs = {k: np.int64(v) for k, v in flag.items()}
+
+    @jax.custom_batching.custom_vmap
+    def call(Ai, Aj, Ax, b):
+        return _native(name, b.shape)(Ai, Aj, Ax, b, **attrs)
+
+    @call.def_vmap
+    def _call_vmap(axis_size, in_batched, Ai, Aj, Ax, b):
+        Ai_batched, Aj_batched, Ax_batched, b_batched = in_batched
+        Ai, Aj = _share_pattern(Ai, Aj, Ai_batched, Aj_batched)
+        if not Ax_batched and not b_batched:
+            return call(Ai, Aj, Ax, b), False
+        if not Ax_batched:
+            return _solve_as_columns(lambda r: call(Ai, Aj, Ax, r), b), True
+        if not b_batched:
+            b = jnp.broadcast_to(b, (axis_size,) + b.shape)
+        return _batched_solve(name, **flag)(Ai, Aj, Ax, b), True
+
+    return _compiled(call)
+
+
+@functools.cache
+def _matrix_call(name, n, shape=(), dtype=jnp.float64):
     """``f(Ai, Aj, Ax)`` for a native call that takes a matrix and no right-hand side.
 
-    ``element_shape(Ai)`` is the shape of one result.  Under ``vmap`` over ``Ax`` the
-    whole batch is one call to ``batched_target``, which runs its elements on several
-    threads, and an outer ``vmap`` merges into the same call.
+    ``shape`` is the shape of one result, or ``None`` for one value per COO entry.
     """
-    key = (target, n)
-    if key in _NESTABLE:
-        return _NESTABLE[key]
+
+    def element_shape(Ai):
+        return Ai.shape if shape is None else shape
 
     @jax.custom_batching.custom_vmap
     def batched(Ai, Aj, Ax):
-        shape = (Ax.shape[0],) + element_shape(Ai)
-        call = jax.ffi.ffi_call(batched_target, jax.ShapeDtypeStruct(shape, dtype))
-        return call(Ai, Aj, Ax, n=np.int64(n))
+        out = (Ax.shape[0],) + element_shape(Ai)
+        return _native(f"{name}_batched", out, dtype)(Ai, Aj, Ax, n=np.int64(n))
 
     @batched.def_vmap
     def _batched_vmap(axis_size, in_batched, Ai, Aj, Ax):
@@ -294,8 +348,7 @@ def _matrix_call(target, batched_target, n, element_shape, dtype):
 
     @jax.custom_batching.custom_vmap
     def single(Ai, Aj, Ax):
-        call = jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(element_shape(Ai), dtype))
-        return call(Ai, Aj, Ax, n=np.int64(n))
+        return _native(name, element_shape(Ai), dtype)(Ai, Aj, Ax, n=np.int64(n))
 
     @single.def_vmap
     def _single_vmap(axis_size, in_batched, Ai, Aj, Ax):
@@ -305,21 +358,21 @@ def _matrix_call(target, batched_target, n, element_shape, dtype):
             return single(Ai, Aj, Ax), False
         return batched(Ai, Aj, Ax), True
 
-    call = _NESTABLE[key] = _compiled(single)
-    return call
+    return _compiled(single)
 
 
-def _token_logdet_call(target, batched_target):
+def _factor_call(name, n):
+    """``f(Ai, Aj, Ax) -> token``; a ``vmap`` gives each element its own factor."""
+    return _matrix_call(name, n, shape=(2,), dtype=jnp.int64)
+
+
+@functools.cache
+def _token_logdet_call(name):
     """``f(token) -> logdet``, whose ``vmap`` over tokens is one batched call."""
-    if target in _NESTABLE:
-        return _NESTABLE[target]
 
     @jax.custom_batching.custom_vmap
     def batched(token):
-        call = jax.ffi.ffi_call(
-            batched_target, jax.ShapeDtypeStruct(token.shape[:1], jnp.float64)
-        )
-        return call(token)
+        return _native(f"{name}_batched", token.shape[:1])(token)
 
     @batched.def_vmap
     def _batched_vmap(axis_size, in_batched, token):
@@ -329,43 +382,28 @@ def _token_logdet_call(target, batched_target):
 
     @jax.custom_batching.custom_vmap
     def single(token):
-        call = jax.ffi.ffi_call(target, jax.ShapeDtypeStruct((), jnp.float64))
-        return call(token)
+        return _native(name, ())(token)
 
     @single.def_vmap
     def _single_vmap(axis_size, in_batched, token):
         return batched(token), True
 
-    call = _NESTABLE[target] = _compiled(single)
-    return call
+    return _compiled(single)
 
 
-def _token_solve_batched(target, attr):
-    """The batched token handler ``target`` as ``f(token, b, flag)``."""
-
-    def f(token, b, flag):
-        call = jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(b.shape, b.dtype))
-        return call(token, b, **{attr: np.int64(flag)})
-
-    return f
-
-
-def _nestable_token_solve(target, attr, flag):
+@functools.cache
+def _batched_token_solve(name, **flag):
     """A batched token solve (``(B, 2)``, ``(B, n[, k])``) that supports nested ``vmap``.
 
-    The token counterpart of :func:`_nestable`: an outer batch of tokens merges
+    The token counterpart of :func:`_batched_solve`: an outer batch of tokens merges
     into the existing batch axis, and an outer batch of ``b`` alone becomes extra
     columns for each token's factor.
     """
-    key = (target, attr, flag)
-    if key in _NESTABLE:
-        return _NESTABLE[key]
-
-    batched = _token_solve_batched(target, attr)
+    attrs = {k: np.int64(v) for k, v in flag.items()}
 
     @jax.custom_batching.custom_vmap
     def call(token, b):
-        return batched(token, b, flag)
+        return _native(f"{name}_batched", b.shape)(token, b, **attrs)
 
     @call.def_vmap
     def _call_vmap(axis_size, in_batched, token, b):
@@ -381,57 +419,28 @@ def _nestable_token_solve(target, attr, flag):
         )
         return x.reshape((outer, inner) + x.shape[1:]), True
 
-    _NESTABLE[key] = call
     return call
 
 
-def _token_solve_vmap(dispatch, target, attr, flag, axis_size, in_batched, token, b):
-    """The ``vmap`` rule shared by the three backends' token solves."""
-    token_batched, b_batched = in_batched
-    if not token_batched:
-        return _solve_as_columns(lambda r: dispatch(token, r), b), True
-    if not b_batched:
-        b = jnp.broadcast_to(b, (axis_size,) + b.shape)
-    return _nestable_token_solve(target, attr, flag)(token, b), True
+@functools.cache
+def _token_solve_call(name, **flag):
+    """``f(token, b)`` for a native solve with a held factor."""
+    attrs = {k: np.int64(v) for k, v in flag.items()}
 
-
-# One custom_vmap-wrapped dispatcher per solve mode: an ordinary (unbatched)
-# FFI call normally.  Under vmap over the values it routes to the batched handler,
-# so the batch loop runs in C++ instead of as XLA per-iteration dispatch; under
-# vmap over b alone it stays one call, with the batch as extra columns
-# (_solve_as_columns). Ai/Aj are shared across the batch (see _share_pattern), so
-# they are not broadcast.
-_DISPATCH = {}
-
-
-def _make_solve_dispatch(mode):
     @jax.custom_batching.custom_vmap
-    def dispatch(Ai, Aj, Ax, b):
-        call = jax.ffi.ffi_call(
-            "sparsax_solve_f64", jax.ShapeDtypeStruct(b.shape, b.dtype)
-        )
-        return call(Ai, Aj, Ax, b, mode=np.int64(mode))
+    def call(token, b):
+        return _native(name, b.shape)(token, b, **attrs)
 
-    @dispatch.def_vmap
-    def _dispatch_vmap(axis_size, in_batched, Ai, Aj, Ax, b):
-        Ai_batched, Aj_batched, Ax_batched, b_batched = in_batched
-        Ai, Aj = _share_pattern(Ai, Aj, Ai_batched, Aj_batched)
-        if not Ax_batched and not b_batched:
-            return dispatch(Ai, Aj, Ax, b), False
-        if not Ax_batched:
-            return _solve_as_columns(lambda r: dispatch(Ai, Aj, Ax, r), b), True
+    @call.def_vmap
+    def _call_vmap(axis_size, in_batched, token, b):
+        token_batched, b_batched = in_batched
+        if not token_batched:
+            return _solve_as_columns(lambda r: call(token, r), b), True
         if not b_batched:
             b = jnp.broadcast_to(b, (axis_size,) + b.shape)
-        return _nestable(_solve_batched, mode)(Ai, Aj, Ax, b), True
+        return _batched_token_solve(name, **flag)(token, b), True
 
-    return dispatch
-
-
-def _solve_ffi(Ai, Aj, Ax, b, mode):
-    dispatch = _DISPATCH.get(mode)
-    if dispatch is None:
-        dispatch = _DISPATCH[mode] = _compiled(_make_solve_dispatch(mode))
-    return dispatch(Ai, Aj, Ax, b)
+    return _compiled(call)
 
 
 def _coo_matvec(Ai, Aj, Ax, v, upper):
@@ -498,7 +507,7 @@ def _solve_spd(Ai, Aj, Ax, b):
         Aj,
         Ax,
         b,
-        solve=lambda Ax_, r: _solve_ffi(Ai, Aj, Ax_, r, MODE_A),
+        solve=lambda Ax_, r: _solve_call("solve", mode=MODE_A)(Ai, Aj, Ax_, r),
         upper=True,
     )
 
@@ -527,24 +536,12 @@ def solve(Ai, Aj, Ax, b, mode=MODE_A):
             runtime with the CHOLMOD failure column in the message).
             ``set_options(on_failure="nan")`` returns NaN instead.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    b = jnp.asarray(b, jnp.float64)
-    if b.ndim not in (1, 2):
-        raise ValueError(f"b must be 1D or 2D, got shape {b.shape}")
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError(
-            f"Ai, Aj, Ax must be 1D with equal lengths, got "
-            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
-        )
-
+    Ai, Aj, Ax = _coo_args(Ai, Aj, Ax)
+    b = _rhs_arg(b)
     if mode != MODE_A:
         # Factor-part solves are building blocks (e.g. MVN sampling); AD
         # through them is not defined.
-        return _solve_ffi(Ai, Aj, Ax, b, mode)
-
+        return _solve_call("solve", mode=mode)(Ai, Aj, Ax, b)
     return _solve_spd(Ai, Aj, Ax, b)
 
 
@@ -559,50 +556,8 @@ def solve(Ai, Aj, Ax, b, mode=MODE_A):
 # Krylov basis at a fixed rho, say) reuses the factor across chains under vmap.
 
 
-def _lu_solve_batched(Ai, Aj, Ax, b, trans):
-    # One FFI call for a whole batch (leading axis 0): the C++ handler loops over
-    # B, reusing the cached analysis and the LU factor cache.
-    call = jax.ffi.ffi_call(
-        "sparsax_lu_solve_batched_f64", jax.ShapeDtypeStruct(b.shape, b.dtype)
-    )
-    return call(Ai, Aj, Ax, b, trans=np.int64(trans))
-
-
-_LU_DISPATCH = {}
-
-
-def _make_lu_dispatch(trans):
-    @jax.custom_batching.custom_vmap
-    def dispatch(Ai, Aj, Ax, b):
-        call = jax.ffi.ffi_call(
-            "sparsax_lu_solve_f64", jax.ShapeDtypeStruct(b.shape, b.dtype)
-        )
-        return call(Ai, Aj, Ax, b, trans=np.int64(trans))
-
-    @dispatch.def_vmap
-    def _dispatch_vmap(axis_size, in_batched, Ai, Aj, Ax, b):
-        Ai_batched, Aj_batched, Ax_batched, b_batched = in_batched
-        Ai, Aj = _share_pattern(Ai, Aj, Ai_batched, Aj_batched)
-        if not Ax_batched and not b_batched:
-            return dispatch(Ai, Aj, Ax, b), False
-        if not Ax_batched:
-            return _solve_as_columns(lambda r: dispatch(Ai, Aj, Ax, r), b), True
-        if not b_batched:
-            b = jnp.broadcast_to(b, (axis_size,) + b.shape)
-        return _nestable(_lu_solve_batched, trans)(Ai, Aj, Ax, b), True
-
-    return dispatch
-
-
-def _lu_solve_ffi(Ai, Aj, Ax, b, trans):
-    dispatch = _LU_DISPATCH.get(trans)
-    if dispatch is None:
-        dispatch = _LU_DISPATCH[trans] = _compiled(_make_lu_dispatch(trans))
-    return dispatch(Ai, Aj, Ax, b)
-
-
-@_compiled
-def _lu_solve_general(Ai, Aj, Ax, b):
+@functools.partial(_compiled, static_argnames="name")
+def _solve_general(name, Ai, Aj, Ax, b):
     # AD by implicit differentiation (see _implicit_solve); the adjoint
     # system A^T v = g reuses the same cached factor (trans=1).  The gradient
     # is db = v, dAx[k] = -v_i x_j for COO entry k at (i, j).
@@ -611,8 +566,8 @@ def _lu_solve_general(Ai, Aj, Ax, b):
         Aj,
         Ax,
         b,
-        solve=lambda Ax_, r: _lu_solve_ffi(Ai, Aj, Ax_, r, 0),
-        transpose_solve=lambda Ax_, r: _lu_solve_ffi(Ai, Aj, Ax_, r, 1),
+        solve=lambda Ax_, r: _solve_call(name, trans=0)(Ai, Aj, Ax_, r),
+        transpose_solve=lambda Ax_, r: _solve_call(name, trans=1)(Ai, Aj, Ax_, r),
     )
 
 
@@ -640,20 +595,7 @@ def lu_solve(Ai, Aj, Ax, b):
             the XLA runtime with the KLU failure status in the message).
             ``set_options(on_failure="nan")`` returns NaN instead.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    b = jnp.asarray(b, jnp.float64)
-    if b.ndim not in (1, 2):
-        raise ValueError(f"b must be 1D or 2D, got shape {b.shape}")
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError(
-            f"Ai, Aj, Ax must be 1D with equal lengths, got "
-            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
-        )
-
-    return _lu_solve_general(Ai, Aj, Ax, b)
+    return _solve_general("lu_solve", *_coo_args(Ai, Aj, Ax), _rhs_arg(b))
 
 
 def lu_solve_bcoo(A, b):
@@ -676,16 +618,6 @@ def lu_solve_bcoo(A, b):
 # the numeric factor, so the per-pattern cache cannot evict it while the token is
 # live. This expresses the recurrence V_{j+1} = A^{-1}(G V_j) that lu_solve
 # cannot (the next solve's RHS depends on the previous solve's output).
-
-
-def _lu_logdet_ffi(Ai, Aj, Ax, n):
-    return _matrix_call(
-        "sparsax_lu_logdet_f64",
-        "sparsax_lu_logdet_batched_f64",
-        n,
-        lambda _: (),
-        jnp.float64,
-    )(Ai, Aj, Ax)
 
 
 def lu_logdet(Ai, Aj, Ax, n):
@@ -716,26 +648,7 @@ def lu_logdet(Ai, Aj, Ax, n):
         Exception: if ``A`` is singular or holds a non-finite value.
             ``set_options(on_failure="nan")`` returns NaN instead.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError(
-            f"Ai, Aj, Ax must be 1D with equal lengths, got "
-            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
-        )
-    return _lu_logdet_ffi(Ai, Aj, Ax, int(n))
-
-
-def _lu_slogdet_ffi(Ai, Aj, Ax, n):
-    return _matrix_call(
-        "sparsax_lu_slogdet_f64",
-        "sparsax_lu_slogdet_batched_f64",
-        n,
-        lambda _: (2,),
-        jnp.float64,
-    )(Ai, Aj, Ax)
+    return _matrix_call("lu_logdet", int(n))(*_coo_args(Ai, Aj, Ax))
 
 
 def lu_slogdet(Ai, Aj, Ax, n):
@@ -757,16 +670,7 @@ def lu_slogdet(Ai, Aj, Ax, n):
         Exception: if ``A`` is singular or holds a non-finite value.
             ``set_options(on_failure="nan")`` returns NaN for both instead.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError(
-            f"Ai, Aj, Ax must be 1D with equal lengths, got "
-            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
-        )
-    out = _lu_slogdet_ffi(Ai, Aj, Ax, int(n))
+    out = _matrix_call("lu_slogdet", int(n), shape=(2,))(*_coo_args(Ai, Aj, Ax))
     return out[..., 0], out[..., 1]
 
 
@@ -790,39 +694,13 @@ def lu_rcond(Ai, Aj, Ax, n):
         Exception: if ``A`` is exactly singular or holds a non-finite value.
             ``set_options(on_failure="nan")`` returns NaN instead.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError(
-            f"Ai, Aj, Ax must be 1D with equal lengths, got "
-            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
-        )
-    return _matrix_call(
-        "sparsax_lu_rcond_f64",
-        "sparsax_lu_rcond_batched_f64",
-        int(n),
-        lambda _: (),
-        jnp.float64,
-    )(Ai, Aj, Ax)
+    return _matrix_call("lu_rcond", int(n))(*_coo_args(Ai, Aj, Ax))
 
 
 def lu_logdet_bcoo(A):
     """:func:`lu_logdet` for a JAX ``BCOO`` matrix ``A``."""
     Ai, Aj, Ax = _bcoo_parts(A)
     return lu_logdet(Ai, Aj, Ax, A.shape[0])
-
-
-def _lu_factor_ffi(Ai, Aj, Ax, n):
-    # vmap(lu_factor) gives each batch element its own factor and token.
-    return _matrix_call(
-        "sparsax_lu_factor_f64",
-        "sparsax_lu_factor_batched_f64",
-        n,
-        lambda _: (2,),
-        jnp.int64,
-    )(Ai, Aj, Ax)
 
 
 def lu_factor(Ai, Aj, Ax, n):
@@ -851,46 +729,7 @@ def lu_factor(Ai, Aj, Ax, n):
         ``Factor`` — an opaque ``int64[2]`` token. Not meant to be inspected;
         pass to :func:`lu_solve_factor` / :func:`lu_logdet_factor`.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError(
-            f"Ai, Aj, Ax must be 1D with equal lengths, got "
-            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
-        )
-    return _lu_factor_ffi(Ai, Aj, Ax, int(n))
-
-
-# One custom_vmap-wrapped dispatcher per trans flag, mirroring solve_factor's
-# dispatcher: vmap over b (one token, many RHS) reuses the token; the batch loop
-# runs in C++.
-_LU_SF_DISPATCH = {}
-
-
-def _make_lu_solve_factor_dispatch(trans):
-    @jax.custom_batching.custom_vmap
-    def dispatch(token, b):
-        call = jax.ffi.ffi_call(
-            "sparsax_lu_solve_factor_f64", jax.ShapeDtypeStruct(b.shape, b.dtype)
-        )
-        return call(token, b, trans=np.int64(trans))
-
-    @dispatch.def_vmap
-    def _dispatch_vmap(axis_size, in_batched, token, b):
-        return _token_solve_vmap(
-            dispatch,
-            "sparsax_lu_solve_factor_batched_f64",
-            "trans",
-            trans,
-            axis_size,
-            in_batched,
-            token,
-            b,
-        )
-
-    return dispatch
+    return _factor_call("lu_factor", int(n))(*_coo_args(Ai, Aj, Ax))
 
 
 def lu_solve_factor(token, b, trans=False):
@@ -919,24 +758,9 @@ def lu_solve_factor(token, b, trans=False):
         produces one factor per batch element. The two nest in either order, as
         one native call.
     """
-    _require_x64()
-    token = jnp.asarray(token, jnp.int64)
-    b = jnp.asarray(b, jnp.float64)
-    if token.shape != (2,):
-        raise ValueError(f"token must be int64[2], got shape {token.shape}")
-    if b.ndim not in (1, 2):
-        raise ValueError(f"b must be 1D or 2D, got shape {b.shape}")
-    key = 1 if trans else 0
-    dispatch = _LU_SF_DISPATCH.get(key)
-    if dispatch is None:
-        dispatch = _LU_SF_DISPATCH[key] = _compiled(_make_lu_solve_factor_dispatch(key))
-    return dispatch(token, b)
-
-
-def _lu_logdet_factor_ffi(token):
-    return _token_logdet_call(
-        "sparsax_lu_logdet_factor_f64", "sparsax_lu_logdet_factor_batched_f64"
-    )(token)
+    return _token_solve_call("lu_solve_factor", trans=int(bool(trans)))(
+        _token_arg(token), _rhs_arg(b)
+    )
 
 
 def lu_logdet_factor(token):
@@ -957,11 +781,7 @@ def lu_logdet_factor(token):
         Under ``vmap`` over a batch of tokens it routes to the batched handler
         (one logdet per chain).
     """
-    _require_x64()
-    token = jnp.asarray(token, jnp.int64)
-    if token.shape != (2,):
-        raise ValueError(f"token must be int64[2], got shape {token.shape}")
-    return _lu_logdet_factor_ffi(token)
+    return _token_logdet_call("lu_logdet_factor")(_token_arg(token))
 
 
 # --- UMFPACK: the second sparse-LU backend for non-symmetric A --------------
@@ -991,59 +811,6 @@ def lu_logdet_factor(token):
 # exposes no equivalent, so lu_logdet reconstructs the same number as a sum of n
 # logarithms off the U diagonal and the row scale factors — overflow-safe too,
 # but carrying rounding accumulated over n terms.
-
-
-def _umf_solve_batched(Ai, Aj, Ax, b, trans):
-    call = jax.ffi.ffi_call(
-        "sparsax_umf_solve_batched_f64", jax.ShapeDtypeStruct(b.shape, b.dtype)
-    )
-    return call(Ai, Aj, Ax, b, trans=np.int64(trans))
-
-
-_UMF_DISPATCH = {}
-
-
-def _make_umf_dispatch(trans):
-    @jax.custom_batching.custom_vmap
-    def dispatch(Ai, Aj, Ax, b):
-        call = jax.ffi.ffi_call(
-            "sparsax_umf_solve_f64", jax.ShapeDtypeStruct(b.shape, b.dtype)
-        )
-        return call(Ai, Aj, Ax, b, trans=np.int64(trans))
-
-    @dispatch.def_vmap
-    def _dispatch_vmap(axis_size, in_batched, Ai, Aj, Ax, b):
-        Ai_batched, Aj_batched, Ax_batched, b_batched = in_batched
-        Ai, Aj = _share_pattern(Ai, Aj, Ai_batched, Aj_batched)
-        if not Ax_batched and not b_batched:
-            return dispatch(Ai, Aj, Ax, b), False
-        if not Ax_batched:
-            return _solve_as_columns(lambda r: dispatch(Ai, Aj, Ax, r), b), True
-        if not b_batched:
-            b = jnp.broadcast_to(b, (axis_size,) + b.shape)
-        return _nestable(_umf_solve_batched, trans)(Ai, Aj, Ax, b), True
-
-    return dispatch
-
-
-def _umf_solve_ffi(Ai, Aj, Ax, b, trans):
-    dispatch = _UMF_DISPATCH.get(trans)
-    if dispatch is None:
-        dispatch = _UMF_DISPATCH[trans] = _compiled(_make_umf_dispatch(trans))
-    return dispatch(Ai, Aj, Ax, b)
-
-
-@_compiled
-def _umf_solve_general(Ai, Aj, Ax, b):
-    # Same AD as lu_solve, with UMFPACK's transpose solve on the cached factor.
-    return _implicit_solve(
-        Ai,
-        Aj,
-        Ax,
-        b,
-        solve=lambda Ax_, r: _umf_solve_ffi(Ai, Aj, Ax_, r, 0),
-        transpose_solve=lambda Ax_, r: _umf_solve_ffi(Ai, Aj, Ax_, r, 1),
-    )
 
 
 def umf_solve(Ai, Aj, Ax, b):
@@ -1077,36 +844,13 @@ def umf_solve(Ai, Aj, Ax, b):
         solve costs the same triangular work as its KLU counterpart and the two
         backends can be timed against each other fairly.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    b = jnp.asarray(b, jnp.float64)
-    if b.ndim not in (1, 2):
-        raise ValueError(f"b must be 1D or 2D, got shape {b.shape}")
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError(
-            f"Ai, Aj, Ax must be 1D with equal lengths, got "
-            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
-        )
-
-    return _umf_solve_general(Ai, Aj, Ax, b)
+    return _solve_general("umf_solve", *_coo_args(Ai, Aj, Ax), _rhs_arg(b))
 
 
 def umf_solve_bcoo(A, b):
     """:func:`umf_solve` for a JAX ``BCOO`` matrix ``A``."""
     Ai, Aj, Ax = _bcoo_parts(A)
     return umf_solve(Ai, Aj, Ax, b)
-
-
-def _umf_logdet_ffi(Ai, Aj, Ax, n):
-    return _matrix_call(
-        "sparsax_umf_logdet_f64",
-        "sparsax_umf_logdet_batched_f64",
-        n,
-        lambda _: (),
-        jnp.float64,
-    )(Ai, Aj, Ax)
 
 
 def umf_logdet(Ai, Aj, Ax, n):
@@ -1141,16 +885,7 @@ def umf_logdet(Ai, Aj, Ax, n):
         Exception: if ``A`` is singular or holds a non-finite value.
             ``set_options(on_failure="nan")`` returns NaN instead.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError(
-            f"Ai, Aj, Ax must be 1D with equal lengths, got "
-            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
-        )
-    return _umf_logdet_ffi(Ai, Aj, Ax, int(n))
+    return _matrix_call("umf_logdet", int(n))(*_coo_args(Ai, Aj, Ax))
 
 
 def umf_slogdet(Ai, Aj, Ax, n):
@@ -1166,22 +901,7 @@ def umf_slogdet(Ai, Aj, Ax, n):
         Exception: if ``A`` is singular or holds a non-finite value.
             ``set_options(on_failure="nan")`` returns NaN for both instead.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError(
-            f"Ai, Aj, Ax must be 1D with equal lengths, got "
-            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
-        )
-    out = _matrix_call(
-        "sparsax_umf_slogdet_f64",
-        "sparsax_umf_slogdet_batched_f64",
-        int(n),
-        lambda _: (2,),
-        jnp.float64,
-    )(Ai, Aj, Ax)
+    out = _matrix_call("umf_slogdet", int(n), shape=(2,))(*_coo_args(Ai, Aj, Ax))
     return out[..., 0], out[..., 1]
 
 
@@ -1199,22 +919,7 @@ def umf_rcond(Ai, Aj, Ax, n):
         Exception: if ``A`` is exactly singular or holds a non-finite value.
             ``set_options(on_failure="nan")`` returns NaN instead.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError(
-            f"Ai, Aj, Ax must be 1D with equal lengths, got "
-            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
-        )
-    return _matrix_call(
-        "sparsax_umf_rcond_f64",
-        "sparsax_umf_rcond_batched_f64",
-        int(n),
-        lambda _: (),
-        jnp.float64,
-    )(Ai, Aj, Ax)
+    return _matrix_call("umf_rcond", int(n))(*_coo_args(Ai, Aj, Ax))
 
 
 class LUBackend(NamedTuple):
@@ -1309,16 +1014,6 @@ def umf_logdet_bcoo(A):
     return umf_logdet(Ai, Aj, Ax, A.shape[0])
 
 
-def _umf_factor_ffi(Ai, Aj, Ax, n):
-    return _matrix_call(
-        "sparsax_umf_factor_f64",
-        "sparsax_umf_factor_batched_f64",
-        n,
-        lambda _: (2,),
-        jnp.int64,
-    )(Ai, Aj, Ax)
-
-
 def umf_factor(Ai, Aj, Ax, n):
     """Factor general (non-symmetric) ``A`` once via UMFPACK, return a token.
 
@@ -1340,43 +1035,7 @@ def umf_factor(Ai, Aj, Ax, n):
         An opaque ``int64[2]`` token. Not meant to be inspected; pass to
         :func:`umf_solve_factor` / :func:`umf_logdet_factor`.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError(
-            f"Ai, Aj, Ax must be 1D with equal lengths, got "
-            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
-        )
-    return _umf_factor_ffi(Ai, Aj, Ax, int(n))
-
-
-_UMF_SF_DISPATCH = {}
-
-
-def _make_umf_solve_factor_dispatch(trans):
-    @jax.custom_batching.custom_vmap
-    def dispatch(token, b):
-        call = jax.ffi.ffi_call(
-            "sparsax_umf_solve_factor_f64", jax.ShapeDtypeStruct(b.shape, b.dtype)
-        )
-        return call(token, b, trans=np.int64(trans))
-
-    @dispatch.def_vmap
-    def _dispatch_vmap(axis_size, in_batched, token, b):
-        return _token_solve_vmap(
-            dispatch,
-            "sparsax_umf_solve_factor_batched_f64",
-            "trans",
-            trans,
-            axis_size,
-            in_batched,
-            token,
-            b,
-        )
-
-    return dispatch
+    return _factor_call("umf_factor", int(n))(*_coo_args(Ai, Aj, Ax))
 
 
 def umf_solve_factor(token, b, trans=False):
@@ -1402,26 +1061,9 @@ def umf_solve_factor(token, b, trans=False):
         ``vmap(umf_solve_factor)`` (both batched) gives one factor per batch
         element. The two nest in either order, as one native call.
     """
-    _require_x64()
-    token = jnp.asarray(token, jnp.int64)
-    b = jnp.asarray(b, jnp.float64)
-    if token.shape != (2,):
-        raise ValueError(f"token must be int64[2], got shape {token.shape}")
-    if b.ndim not in (1, 2):
-        raise ValueError(f"b must be 1D or 2D, got shape {b.shape}")
-    key = 1 if trans else 0
-    dispatch = _UMF_SF_DISPATCH.get(key)
-    if dispatch is None:
-        dispatch = _UMF_SF_DISPATCH[key] = _compiled(
-            _make_umf_solve_factor_dispatch(key)
-        )
-    return dispatch(token, b)
-
-
-def _umf_logdet_factor_ffi(token):
-    return _token_logdet_call(
-        "sparsax_umf_logdet_factor_f64", "sparsax_umf_logdet_factor_batched_f64"
-    )(token)
+    return _token_solve_call("umf_solve_factor", trans=int(bool(trans)))(
+        _token_arg(token), _rhs_arg(b)
+    )
 
 
 def umf_logdet_factor(token):
@@ -1436,11 +1078,7 @@ def umf_logdet_factor(token):
     Returns:
         Scalar float64 ``log(abs(det(A)))``.
     """
-    _require_x64()
-    token = jnp.asarray(token, jnp.int64)
-    if token.shape != (2,):
-        raise ValueError(f"token must be int64[2], got shape {token.shape}")
-    return _umf_logdet_factor_ffi(token)
+    return _token_logdet_call("umf_logdet_factor")(_token_arg(token))
 
 
 def _cache_size_code(n):
@@ -1509,26 +1147,6 @@ def set_token_cache_size(n):
     _cpp.set_token_cache_size(int(n))
 
 
-def _logdet_ffi(Ai, Aj, Ax, n):
-    return _matrix_call(
-        "sparsax_logdet_f64",
-        "sparsax_logdet_batched_f64",
-        n,
-        lambda _: (),
-        jnp.float64,
-    )(Ai, Aj, Ax)
-
-
-def _selinv_ffi(Ai, Aj, Ax, n):
-    return _matrix_call(
-        "sparsax_selinv_f64",
-        "sparsax_selinv_batched_f64",
-        n,
-        lambda Ai_: Ai_.shape,
-        jnp.float64,
-    )(Ai, Aj, Ax)
-
-
 # AD of logdet.  log|A| depends on Ax only through A: d log|A| = tr(A^{-1} dA), and
 # for a stored upper-triangle value at (i, j), which sets both A_ij and A_ji, the
 # sensitivity is (A^{-1})_ij + (A^{-1})_ji = 2 (A^{-1})_ij; a diagonal value
@@ -1539,16 +1157,16 @@ def _selinv_ffi(Ai, Aj, Ax, n):
 # the time the backward pass runs.
 @functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
 def _logdet_vjp(Ai, Aj, Ax, n):
-    return _logdet_ffi(Ai, Aj, Ax, n)
+    return _matrix_call("logdet", n)(Ai, Aj, Ax)
 
 
 def _logdet_fwd(Ai, Aj, Ax, n):
-    return _logdet_ffi(Ai, Aj, Ax, n), (Ai, Aj, Ax)
+    return _matrix_call("logdet", n)(Ai, Aj, Ax), (Ai, Aj, Ax)
 
 
 def _logdet_bwd(n, saved, g):
     Ai, Aj, Ax = saved
-    z = _selinv_ffi(Ai, Aj, Ax, n)
+    z = _matrix_call("selinv", n, shape=None)(Ai, Aj, Ax)
     return None, None, g * jnp.where(Ai == Aj, z, jnp.where(Ai < Aj, 2.0 * z, 0.0))
 
 
@@ -1577,19 +1195,7 @@ def rcond(Ai, Aj, Ax, n):
         Exception: if the matrix is not positive definite.
             ``set_options(on_failure="nan")`` returns NaN instead.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError("Ai, Aj, Ax must be 1D with equal lengths")
-    return _matrix_call(
-        "sparsax_rcond_f64",
-        "sparsax_rcond_batched_f64",
-        int(n),
-        lambda _: (),
-        jnp.float64,
-    )(Ai, Aj, Ax)
+    return _matrix_call("rcond", int(n))(*_coo_args(Ai, Aj, Ax))
 
 
 def selinv(Ai, Aj, Ax, n):
@@ -1615,13 +1221,7 @@ def selinv(Ai, Aj, Ax, n):
         Off-diagonal values are symmetric (``(A^{-1})[i, j] == (A^{-1})[j, i]``),
         so entries below the diagonal carry the same value as their transpose.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError("Ai, Aj, Ax must be 1D with equal lengths")
-    return _selinv_ffi(Ai, Aj, Ax, int(n))
+    return _matrix_call("selinv", int(n), shape=None)(*_coo_args(Ai, Aj, Ax))
 
 
 def logdet(Ai, Aj, Ax, n):
@@ -1646,13 +1246,7 @@ def logdet(Ai, Aj, Ax, n):
     Returns:
         Scalar float64 ``log(det(A))``.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    n = int(n)
-
-    return _logdet_spd(Ai, Aj, Ax, n)
+    return _logdet_spd(*_coo_args(Ai, Aj, Ax), int(n))
 
 
 # factor_solve dispatchers, cached by (mode_chain, chain_lens, want_logdet, n).
@@ -1682,7 +1276,7 @@ def _make_factor_solve_dispatch(mode_chain, chain_lens, want_logdet, n):
 
     @batched.def_vmap
     def _batched_vmap(axis_size, in_batched, Ai, Aj, Ax, bs):
-        # An outer vmap merges into the batch axis, as in _nestable.
+        # An outer vmap merges into the batch axis, as in _batched_solve.
         Ai_b, Aj_b, Ax_b, bs_b = in_batched
         Ai, Aj = _share_pattern(Ai, Aj, Ai_b, Aj_b)
         Ax = spread(axis_size, Ax, Ax_b)
@@ -1746,13 +1340,7 @@ def factor_solve(Ai, Aj, Ax, rhs, want_logdet=False, n=None):
         This primitive has no autodiff rule. Use :func:`solve` /
         :func:`logdet`, which define VJPs, when you need gradients.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError("Ai, Aj, Ax must be 1D with equal lengths")
-
+    Ai, Aj, Ax = _coo_args(Ai, Aj, Ax)
     bs, chain_lens, mode_chain = [], [], []
     for entry in rhs:
         b, modes = entry
@@ -1836,18 +1424,6 @@ def sample_gaussian(Ai, Aj, Ax, b, z, want_logdet=False):
 # :func:`logdet` when gradients are needed.
 
 
-def _factor_ffi(Ai, Aj, Ax, n):
-    # vmap(factor) gives each batch element its own factor and token: one factor
-    # per chain, matching factor_solve's per-element factorization.
-    return _matrix_call(
-        "sparsax_factor_f64",
-        "sparsax_factor_batched_f64",
-        n,
-        lambda _: (2,),
-        jnp.int64,
-    )(Ai, Aj, Ax)
-
-
 def factor(Ai, Aj, Ax, n):
     """Factor SPD ``A`` once, returning a reusable factor token.
 
@@ -1881,47 +1457,7 @@ def factor(Ai, Aj, Ax, n):
         :func:`clear_cache` to drop all factors and invalidate outstanding
         tokens.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError(
-            f"Ai, Aj, Ax must be 1D with equal lengths, got "
-            f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
-        )
-    return _factor_ffi(Ai, Aj, Ax, int(n))
-
-
-# One custom_vmap-wrapped dispatcher per solve mode: unbatched normally, but
-# under vmap it routes to the batched handler so the batch loop runs in C++.
-# This mirrors the solve() dispatcher and lets vmap over b (one factor, many
-# RHS) reuse the token without per-iteration Python dispatch.
-_SF_DISPATCH = {}
-
-
-def _make_solve_factor_dispatch(mode):
-    @jax.custom_batching.custom_vmap
-    def dispatch(token, b):
-        call = jax.ffi.ffi_call(
-            "sparsax_solve_factor_f64", jax.ShapeDtypeStruct(b.shape, b.dtype)
-        )
-        return call(token, b, mode=np.int64(mode))
-
-    @dispatch.def_vmap
-    def _dispatch_vmap(axis_size, in_batched, token, b):
-        return _token_solve_vmap(
-            dispatch,
-            "sparsax_solve_factor_batched_f64",
-            "mode",
-            mode,
-            axis_size,
-            in_batched,
-            token,
-            b,
-        )
-
-    return dispatch
+    return _factor_call("factor", int(n))(*_coo_args(Ai, Aj, Ax))
 
 
 def solve_factor(token, b, mode=MODE_A):
@@ -1951,23 +1487,7 @@ def solve_factor(token, b, mode=MODE_A):
         batch element, matching :func:`factor_solve`'s batch semantics. The two
         nest in either order, as one native call.
     """
-    _require_x64()
-    token = jnp.asarray(token, jnp.int64)
-    b = jnp.asarray(b, jnp.float64)
-    if token.shape != (2,):
-        raise ValueError(f"token must be int64[2], got shape {token.shape}")
-    if b.ndim not in (1, 2):
-        raise ValueError(f"b must be 1D or 2D, got shape {b.shape}")
-    dispatch = _SF_DISPATCH.get(mode)
-    if dispatch is None:
-        dispatch = _SF_DISPATCH[mode] = _compiled(_make_solve_factor_dispatch(mode))
-    return dispatch(token, b)
-
-
-def _logdet_factor_ffi(token):
-    return _token_logdet_call(
-        "sparsax_logdet_factor_f64", "sparsax_logdet_factor_batched_f64"
-    )(token)
+    return _token_solve_call("solve_factor", mode=mode)(_token_arg(token), _rhs_arg(b))
 
 
 def logdet_factor(token):
@@ -1987,11 +1507,7 @@ def logdet_factor(token):
         so this call is essentially free. Under ``vmap`` over a batch of tokens
         it routes to the batched handler (one logdet per chain).
     """
-    _require_x64()
-    token = jnp.asarray(token, jnp.int64)
-    if token.shape != (2,):
-        raise ValueError(f"token must be int64[2], got shape {token.shape}")
-    return _logdet_factor_ffi(token)
+    return _token_logdet_call("logdet_factor")(_token_arg(token))
 
 
 def update_solve(Ai, Aj, Ax, C, b, downdate=False, mode=MODE_A, return_logdet=False):
@@ -2026,20 +1542,13 @@ def update_solve(Ai, Aj, Ax, C, b, downdate=False, mode=MODE_A, return_logdet=Fa
             updated matrix indefinite.
             ``set_options(on_failure="nan")`` returns NaN instead.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
+    Ai, Aj, Ax = _coo_args(Ai, Aj, Ax)
+    b = _rhs_arg(b)
     C = jnp.asarray(C, jnp.float64)
-    b = jnp.asarray(b, jnp.float64)
     if C.ndim == 1:
         C = C[:, None]
     if C.ndim != 2:
         raise ValueError(f"C must be 1D or 2D (n, k), got shape {C.shape}")
-    if b.ndim not in (1, 2):
-        raise ValueError(f"b must be 1D or 2D, got shape {b.shape}")
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError("Ai, Aj, Ax must be 1D with equal lengths")
 
     call = jax.ffi.ffi_call(
         "sparsax_updown_solve_f64",
@@ -2226,12 +1735,7 @@ def argmax_logprob(
     Returns:
         ``[n_paths]`` float64 log-probabilities, or a scalar for 1D ``mean``.
     """
-    _require_x64()
-    Ai = jnp.asarray(Ai, jnp.int32)
-    Aj = jnp.asarray(Aj, jnp.int32)
-    Ax = jnp.asarray(Ax, jnp.float64)
-    if Ai.ndim != 1 or Ai.shape != Aj.shape or Ax.shape != Ai.shape:
-        raise ValueError("Ai, Aj, Ax must be 1D with equal lengths")
+    Ai, Aj, Ax = _coo_args(Ai, Aj, Ax)
     mean = jnp.asarray(mean, jnp.float64)
     single = mean.ndim == 1
     if single:
