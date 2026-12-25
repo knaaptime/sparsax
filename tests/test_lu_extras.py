@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 import sparsax
+from sparsax import _lu_backend
 
 SLOGDETS = {"klu": sparsax.lu_slogdet, "umfpack": sparsax.umf_slogdet}
 LU_RCONDS = {"klu": sparsax.lu_rcond, "umfpack": sparsax.umf_rcond}
@@ -243,12 +244,15 @@ class TestLuBackend:
 
     def test_a_logdet_workload_turns_to_umfpack_sooner(self, monkeypatch):
         """UMFPACK reads a determinant where KLU sums logarithms, so its lead starts earlier."""
-        assert sparsax._LU_UMFPACK_ABOVE["logdet"] < sparsax._LU_UMFPACK_ABOVE["solve"]
+        assert (
+            _lu_backend._LU_UMFPACK_ABOVE["logdet"]
+            < _lu_backend._LU_UMFPACK_ABOVE["solve"]
+        )
         args = sparse_pattern()
         work = sparsax._cpp.lu_work(*args)
         per_entry = work["flops"] / (work["lnz"] + work["unz"])
-        monkeypatch.setitem(sparsax._LU_UMFPACK_ABOVE, "logdet", per_entry - 1.0)
-        monkeypatch.setitem(sparsax._LU_UMFPACK_ABOVE, "solve", per_entry + 1.0)
+        monkeypatch.setitem(_lu_backend._LU_UMFPACK_ABOVE, "logdet", per_entry - 1.0)
+        monkeypatch.setitem(_lu_backend._LU_UMFPACK_ABOVE, "solve", per_entry + 1.0)
         assert sparsax.lu_backend(*args, workload="logdet").name == "umfpack"
         assert sparsax.lu_backend(*args, workload="solve").name == "klu"
 
