@@ -144,7 +144,7 @@ static ffi::Error LuSolveBatchedImpl(ffi::Buffer<ffi::S32> Ai,
   const int64_t bstride = n * nrhs;
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    auto num = B::factor(pat, Axd + s * nnz, nnz, &e);
+    auto num = B::factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     if (!num->factored()) {
       fill_nan(xd + s * bstride, bstride);
@@ -170,7 +170,7 @@ static ffi::Error LuFactorImpl(ffi::Buffer<ffi::S32> Ai, ffi::Buffer<ffi::S32> A
   if (!pat) return ffi::Error::InvalidArgument(err);
   auto num = B::factor(pat, Ax.typed_data(), nnz, &err);
   if (!num) return ffi::Error::Internal(err);
-  B::tokens().issue({pat, num}, token->typed_data());
+  B::tokens().issue({pat, num}, B::tokens().reserve(1), 0, token->typed_data());
   return ffi::Error::Success();
 }
 
@@ -187,11 +187,12 @@ static ffi::Error LuFactorBatchedImpl(ffi::Buffer<ffi::S32> Ai,
   if (!pat) return ffi::Error::InvalidArgument(err);
   const double* Axd = Ax.typed_data();
   int64_t* td = token->typed_data();
+  const TokenKeys keys = B::tokens().reserve(batch);
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    auto num = B::factor(pat, Axd + s * nnz, nnz, &e);
+    auto num = B::factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
-    B::tokens().issue({pat, num}, td + s * 2);
+    B::tokens().issue({pat, num}, keys, s, td + s * 2);
     return "";
   });
   if (!err.empty()) return ffi::Error::Internal(err);
@@ -307,7 +308,7 @@ static ffi::Error lu_read_factors_batched(ffi::Buffer<ffi::S32>& Ai,
   const double* Axd = Ax.typed_data();
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    auto num = B::factor(pat, Axd + s * nnz, nnz, &e);
+    auto num = B::factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     return read(pat.get(), num.get(), out + s * width);
   });

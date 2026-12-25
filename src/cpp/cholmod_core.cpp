@@ -179,26 +179,27 @@ double factor_logdet(const cholmod_factor* L) {
   return acc;
 }
 
+// What a cached factor may come to hold.  A simplicial one is counted twice, for the
+// LDL' copy its selected inverse builds.
+static size_t chol_factor_bytes(const cholmod_factor* L) {
+  if (L->is_super)
+    return L->xsize * sizeof(double) + L->ssize * sizeof(int32_t);
+  return 2 * L->nzmax * (sizeof(double) + sizeof(int32_t));
+}
+
 // Return a numeric factor for these COO values: a hit on the pattern's cache,
 // or a fresh factorization into a copy of the symbolic factor, done outside
 // any lock with this thread's workspace and then cached.
 CholNumPtr chol_get_factor(const std::shared_ptr<CholPattern>& pat,
                                   const double* Ax, int64_t nnz,
-                                  std::string* err) {
+                                  std::string* err, int64_t batch) {
   uint64_t h = fnv1a(Ax, nnz * sizeof(double), 14695981039346656037ULL);
   cholmod_factor* recycled = nullptr;
   // A numeric factor refactors in place (cholmod_factorize keeps its
   // supernodal/simplicial form), skipping the copy of the symbolic factor.
   CholNumPtr hit = find_or_claim_factor(*pat, Ax, nnz, h, [&] {
-    if (CholSlot* v = evictable_slot_locked(
-            pat->cache, pat->next,
-            g_chol_cache_cap.load(std::memory_order_relaxed))) {
-      recycled = v->num->L;
-      v->num->L = nullptr;
-      v->num.reset();
-      v->hash = 0;
-      v->Ax.clear();
-    }
+    recycled = recycle_evicted_locked<cholmod_factor>(
+        *pat, g_chol_cache_limit.for_batch(batch, pat->factor_bytes));
   });
   if (hit) return hit;
   InFlightClaim claim(pat->cache_mtx, pat->in_flight, h);
@@ -237,7 +238,8 @@ CholNumPtr chol_get_factor(const std::shared_ptr<CholPattern>& pat,
         "sparsax: matrix is not positive definite", err);
   }
   g_num_factorizations.fetch_add(1, std::memory_order_relaxed);
-  cache_factor(*pat, g_chol_cache_cap.load(std::memory_order_relaxed), h, Ax, nnz, num);
+  num->bytes = chol_factor_bytes(num->L);
+  cache_factor(*pat, g_chol_cache_limit, batch, h, Ax, nnz, num);
   return num;
 }
 
@@ -572,9 +574,8 @@ ffi::Error chol_selinv(const CholPattern* pat, CholNumeric* num,
   return ffi::Error::Success();
 }
 
-void chol_set_cache_size(size_t cap) {
-  g_chol_cache_cap = cap;
-  trim_numeric_caches(g_chol_reg_mtx, g_chol_registry, cap);
+void chol_set_cache_size(int64_t cap) {
+  trim_numeric_caches(g_chol_reg_mtx, g_chol_registry, g_chol_cache_limit.set(cap));
 }
 
 // Drop the patterns and invalidate outstanding factor tokens.  The factors are

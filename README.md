@@ -41,10 +41,11 @@ than `scipy.sparse.linalg.splu`, while running entirely inside `jax.jit`.
 - **`vmap`**: `jax.vmap(solve)` lowers to a *single* native FFI call that loops over the
   batch in C++ (reusing the cached analysis), rather than XLA per-iteration dispatch. A batch
   of right-hand sides against fixed values is one multi-column solve on one factor.
-  Composes with `grad` (`vmap(grad(solve))` batches too).
-- **Autodiff**: `solve` has a custom reverse-mode VJP in both `Ax` and `b`; `logdet` has one
-  in `Ax` via the selected inverse. `lu_solve` is differentiable in `Ax` and `b` (transpose
-  solve), as is `umf_solve`; `lu_logdet` and `umf_logdet` are not differentiable. Together
+  Composes with `grad` (`vmap(grad(solve))` batches too). A batch shares one sparsity pattern;
+  different patterns raise an error.
+- **Autodiff**: `solve`, `lu_solve` and `umf_solve` are differentiable in `Ax` and `b`, to any
+  order, and `logdet` in `Ax`, once, via the selected inverse. `lu_logdet` and `umf_logdet` are
+  not differentiable. Together
   `solve`/`logdet` give the gradient of a
   Gaussian log-density, so a precision matrix's values can be fit by HMC/NUTS, VI, or
   empirical-Bayes optimization.
@@ -58,6 +59,12 @@ than `scipy.sparse.linalg.splu`, while running entirely inside `jax.jit`.
   through JAX/XLA.
 
 ## Installation
+
+```bash
+pip install sparsax
+```
+
+To build from source:
 
 ```bash
 conda env create -f environment.yml   # suitesparse, jax, nanobind, cmake, ...
@@ -217,14 +224,16 @@ output — `factor` / `solve_factor` / `logdet_factor` (CHOLMOD), `lu_factor` /
 to the numeric factor, guaranteeing reuse inside `lax.fori_loop` without relying on a host-side
 cache surviving JIT-compiled iterations.
 
-Tokens are plain arrays with no destructor, so each backend keeps only its 64 newest
-(`set_token_cache_size` changes it) and releases the rest; a released token raises a
-"stale factor token" error. Hold a token across at most that many newer factorizations of its
-backend, or refactor. A token works only with its own backend's functions and a `b` of the
+Tokens are plain arrays with no destructor, so each backend releases a token once it has issued
+64 newer ones (`set_token_cache_size` changes it); a released token raises a
+"stale factor token" error. The tokens of one `vmap(factor)` do not count against each other, so
+a batch of any size is usable when it is returned. A token works only with its own backend's functions and a `b` of the
 factor's size; anything else raises an error.
 
-Once a pattern's value cache is full (`set_lu_cache_size`, `set_umf_cache_size`,
-`set_num_cache_size`; 32 by default), a factorization at new values reuses the storage of the
+Each pattern keeps its last 32 numeric factors, or a whole `vmap` batch if that is larger and its
+factors take no more than 1 GiB together, so that a vmapped log-density and its gradient factor
+once per chain. `set_num_cache_size`, `set_lu_cache_size` and `set_umf_cache_size` fix the number
+instead. Once the cache is full, a factorization at new values reuses the storage of the
 factor it evicts, provided no token or in-flight solve still holds it: CHOLMOD refactors it in
 place, and KLU runs `klu_refactor` on its pivot sequence (1.2–1.8× cheaper than `klu_factor`),
 falling back to a full factorization if the reciprocal pivot growth collapses. UMFPACK's symbolic
@@ -270,7 +279,7 @@ separate `solve`/`logdet` primitives. `factor_solve` has no autodiff rule; use
 
 The KLU analogue is `lu_factor` + `lu_solve_factor` (+ `lu_logdet_factor`): factorize once,
 then issue an unbounded sequence of solves (and a logdet) against the same LU factor inside a
-JIT-compiled loop, without re-hashing `Ax` or risking LRU eviction mid-sweep.
+JIT-compiled loop, without re-hashing `Ax` or risking eviction mid-sweep.
 
 ## Gradients & the selected inverse
 

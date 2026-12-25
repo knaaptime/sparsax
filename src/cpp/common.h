@@ -380,12 +380,44 @@ inline auto find_or_claim_factor(Pattern& pat, const double* Ax, int64_t nnz,
   return nullptr;
 }
 
+// How many numeric factors a backend keeps per pattern: 32, or a whole vmap batch
+// when that is larger.  One evaluation of a vmapped log-density asks for each
+// element's factor several times (solve, logdet, their gradients), and a batch that
+// outgrows the cache evicts every factor before its next use.  A batch gets the room
+// only if all of it fits in kBatchCacheBytes, since room for part of one is no help.
+// A size set by the user is a bound on memory, and holds whatever the batch.
+constexpr size_t kDefaultCacheSize = 32;
+constexpr size_t kBatchCacheBytes = size_t{1} << 30;
+
+class CacheLimit {
+ public:
+  // n < 0 restores the default.  Returns the size now in force.
+  size_t set(int64_t n) {
+    fixed_ = n >= 0;
+    size_ = n < 0 ? kDefaultCacheSize : std::max<size_t>(1, static_cast<size_t>(n));
+    return size_;
+  }
+  // factor_bytes is 0 until the pattern has a factor, when nothing can be evicted.
+  size_t for_batch(int64_t batch, size_t factor_bytes) const {
+    const size_t size = size_, want = static_cast<size_t>(batch);
+    if (fixed_ || want <= size || factor_bytes > kBatchCacheBytes / want) return size;
+    return want;
+  }
+
+ private:
+  std::atomic<size_t> size_{kDefaultCacheSize};
+  std::atomic<bool> fixed_{false};
+};
+
 // Put a finished factor in the cache: a free slot, or else the next in rotation,
 // which drops the old factor once nothing else holds it.
 template <class Pattern, class Holder>
-inline void cache_factor(Pattern& pat, size_t cap, uint64_t h, const double* Ax,
-                         int64_t nnz, const std::shared_ptr<Holder>& num) {
+inline void cache_factor(Pattern& pat, const CacheLimit& limit, int64_t batch,
+                         uint64_t h, const double* Ax, int64_t nnz,
+                         const std::shared_ptr<Holder>& num) {
   std::lock_guard<std::mutex> lk(pat.cache_mtx);
+  pat.factor_bytes = num->bytes + nnz * sizeof(double);
+  const size_t cap = limit.for_batch(batch, pat.factor_bytes);
   if (pat.cache.size() < cap) {
     pat.cache.push_back({h, std::vector<double>(Ax, Ax + nnz), num});
   } else if (!pat.cache.empty()) {
@@ -432,13 +464,21 @@ inline void clear_patterns_locked(PatternRegistry<Pattern>& registry) {
 // storage is detached here, under cache_mtx, and the new factorization is
 // written into it instead of into a fresh allocation.  The slot is left empty
 // (a lookup skips it) until the insert below refills a slot.
-template <class Slot>
-inline Slot* evictable_slot_locked(std::vector<Slot>& cache, size_t next,
-                                   size_t cap) {
-  if (cache.empty() || cache.size() < cap) return nullptr;
-  Slot& s = cache[next % cache.size()];
-  if (!s.num || s.num.use_count() != 1) return nullptr;
-  return &s;
+//
+// The storage leaves through the holder's destructor, by way of its `heir`, and not
+// by reading the holder here.  use_count() says that the last user has let go but does
+// not order this thread after that user's reads; dropping the last reference does.
+template <class Raw, class Pattern>
+inline Raw* recycle_evicted_locked(Pattern& pat, size_t cap) {
+  if (pat.cache.empty() || pat.cache.size() < cap) return nullptr;
+  auto& slot = pat.cache[pat.next % pat.cache.size()];
+  if (!slot.num || slot.num.use_count() != 1) return nullptr;
+  Raw* raw = nullptr;
+  slot.num->heir = &raw;
+  slot.num.reset();
+  slot.hash = 0;
+  slot.Ax.clear();
+  return raw;
 }
 
 // The shape checks every handler on a batch of values needs: Ax is (batch, nnz).
@@ -459,21 +499,17 @@ inline std::string check_batched_coo(const ffi::Buffer<ffi::S32>& Ai,
 // Token tables are bounded.  A token pins its numeric factor, and tokens are
 // plain integer arrays with no destructor, so a table that only grew kept every
 // factor a sampler ever built through factor / lu_factor / umf_factor (24 MB
-// per factor at n = 40,000).  Each table keeps its newest g_token_cap tokens
-// and drops the oldest (keys only increase, so the oldest is begin()).  A token
-// used after it is dropped fails as stale; callers that hold a token across
+// per factor at n = 40,000).  Each table drops a token once g_token_cap newer ones
+// exist.  A token used after that fails as stale; callers that hold a token across
 // many later factorizations must refactor, or raise the cap.
+//
+// The tokens of one batched call do not count against each other: they are returned
+// together, so none may be stale on arrival, however large the batch.
 inline std::atomic<size_t> g_token_cap{64};
 
-template <class Map>
-inline void trim_token_table_locked(Map& slots) {
-  size_t cap = std::max<size_t>(1, g_token_cap.load(std::memory_order_relaxed));
-  while (slots.size() > cap) slots.erase(slots.begin());
-}
-
 inline const char* kStaleTokenHint =
-    " -- more than set_token_cache_size() newer tokens were created since this "
-    "one (or clear_cache ran); refactor, or raise the token cache size";
+    " -- set_token_cache_size() newer tokens were created since this one (or "
+    "clear_cache ran); refactor, or raise the token cache size";
 
 // token[0] of a factorization that failed under on_failure="nan".  It names no
 // slot: a consumer resolves it to an empty held factor and answers with NaN,
@@ -535,24 +571,43 @@ struct HeldFactor {
   std::shared_ptr<Holder> num;
 };
 
-// One backend's tokens.  Keys only increase, 0 means "invalid", and the table keeps
-// the newest g_token_cap.  A copy of the references leaves `resolve`, so the factor
-// stays alive for the caller's solve even if clear_cache runs meanwhile.
+// The keys one factor call issues to its batch, [first, first + count).
+struct TokenKeys {
+  uint64_t first, count;
+};
+
+// One backend's tokens.  Keys only increase and 0 means "invalid".  A copy of the
+// references leaves `resolve`, so the factor stays alive for the caller's solve even
+// if clear_cache runs meanwhile.
 template <class Held>
 class TokenTable {
  public:
   TokenTable(TokenIssuer issuer, const char* who) : issuer_(issuer), who_(who) {}
 
-  void issue(const Held& held, int64_t* token) {
+  // Keys for the `count` tokens of one call, and the end of any token that now has
+  // g_token_cap newer ones.  A batch reserves before it factors, so that the factors
+  // it displaces are gone before it builds its own.
+  TokenKeys reserve(int64_t count) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    const TokenKeys keys{next_key_, static_cast<uint64_t>(count)};
+    next_key_ += keys.count;
+    const size_t cap = std::max<size_t>(1, g_token_cap.load(std::memory_order_relaxed));
+    // Older tokens belong to calls that ended earlier, so the expired are in front.
+    while (!slots_.empty() && next_key_ - slots_.begin()->second.call_end >= cap)
+      slots_.erase(slots_.begin());
+    return keys;
+  }
+
+  // Write token s of the call that reserved `keys`.
+  void issue(const Held& held, const TokenKeys& keys, int64_t s, int64_t* token) {
     token[1] = issuer_;
     if (!held.num->factored()) {
       token[0] = kFailedTokenKey;
       return;
     }
+    const uint64_t key = keys.first + static_cast<uint64_t>(s);
     std::lock_guard<std::mutex> lk(mtx_);
-    const uint64_t key = next_key_++;
-    slots_.emplace(key, held);
-    trim_token_table_locked(slots_);
+    slots_.emplace(key, Slot{held, keys.first + keys.count});
     token[0] = static_cast<int64_t>(key);
   }
 
@@ -571,7 +626,7 @@ class TokenTable {
       *err = who_ + ": stale factor token" + kStaleTokenHint;
       return nullptr;
     }
-    return std::make_shared<Held>(it->second);
+    return std::make_shared<Held>(it->second.held);
   }
 
   void clear() {
@@ -582,8 +637,12 @@ class TokenTable {
  private:
   TokenIssuer issuer_;
   std::string who_;
+  struct Slot {
+    Held held;
+    uint64_t call_end;  // one past the last key of the call that issued it
+  };
   std::mutex mtx_;
-  std::map<uint64_t, Held> slots_;
+  std::map<uint64_t, Slot> slots_;
   uint64_t next_key_ = 1;
 };
 

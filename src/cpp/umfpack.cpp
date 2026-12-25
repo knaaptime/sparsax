@@ -27,15 +27,14 @@
 //
 // Structure mirrors KLU exactly: a shared pattern (the umfpack_di_symbolic
 // analysis + CSC structure, immutable after create) owning a content-addressed
-// LRU of numeric factors keyed on the COO values, with the expensive numeric
+// cache of numeric factors keyed on the COO values, with the expensive numeric
 // work done outside the registry lock; plus a token side-table holding strong
-// references so lu-style factor tokens survive LRU eviction.
+// references so lu-style factor tokens survive eviction.
 // ===========================================================================
 
 // Numeric factors retained per UMFPACK pattern. Same role and default as the
-// KLU cache (see set_umf_cache_size): under vmap it must be at least the batch
-// size or a factor-once-solve-many sweep silently refactorizes.
-static std::atomic<size_t> g_umf_cache_cap{32};
+// KLU cache (see set_umf_cache_size).
+static CacheLimit g_umf_cache_limit;
 
 // Fill a Control array with the settings every UMFPACK call in this file uses.
 // Print level 0 keeps UMFPACK off stderr (errors are surfaced as XLA errors,
@@ -51,12 +50,13 @@ static void umf_control(double* Control) {
   Control[UMFPACK_IRSTEP] = 0;
 }
 
-// A numeric factor with refcounted lifetime, exactly as for KLU: the LRU and
+// A numeric factor with refcounted lifetime, exactly as for KLU: the cache and
 // any thread currently solving with it both hold a shared_ptr, so eviction
 // never frees a factor an in-flight solve is still using.
 struct UmfNumericHolder {
   void* num = nullptr;
   double rcond = std::numeric_limits<double>::quiet_NaN();  // Info[UMFPACK_RCOND]
+  size_t bytes = 0;
   bool factored() const { return num != nullptr; }
   ~UmfNumericHolder() {
     if (num) umfpack_di_free_numeric(&num);
@@ -69,7 +69,7 @@ using UmfNumericSlot = NumericSlot<UmfNumericHolder>;
 // The shared, immutable-after-create pattern: umfpack_di_symbolic's analysis
 // (column pre-ordering + supernodal column elimination tree) plus the CSC
 // structure. UMFPACK treats the Symbolic object as read-only during numeric,
-// so all threads share one without locking; the numeric LRU has its own short
+// so all threads share one without locking; the numeric cache has its own short
 // mutex, held only across the lookup/insert.
 struct UmfPattern {
   int64_t n = 0;
@@ -83,6 +83,7 @@ struct UmfPattern {
   std::vector<UmfNumericSlot> cache;
   FactorsInFlight in_flight;
   size_t next = 0;                  // round-robin eviction cursor
+  size_t factor_bytes = 0;          // the last factor cached
   ~UmfPattern() {
     if (symbolic) umfpack_di_free_symbolic(&symbolic);
   }
@@ -94,7 +95,7 @@ static std::atomic<uint64_t> g_umf_generation{1};  // bumped by clear_cache
 static std::atomic<int64_t> g_umf_num_factorizations{0};
 
 // UMFPACK factor tokens: a slot holds a strong reference to the numeric factor, so
-// the per-pattern LRU cannot evict a factor a live token references.
+// the per-pattern cache cannot evict a factor a live token references.
 using UmfHeldFactor = HeldFactor<UmfPattern, UmfNumericHolder>;
 static TokenTable<UmfHeldFactor> g_umf_tokens(kTokenUmfpack, "sparsax(umfpack)");
 
@@ -174,11 +175,11 @@ static std::shared_ptr<UmfPattern> umf_get_pattern(const int32_t* Ai,
 }
 
 // Return a refcounted numeric factor for these COO values: hit the pattern's
-// shared LRU (short lock) or build a fresh umfpack_di_numeric outside the lock
+// shared cache (short lock) or build a fresh umfpack_di_numeric outside the lock
 // with this thread's own Control + scratch.
 static UmfNumPtr umf_get_factor(const std::shared_ptr<UmfPattern>& pat,
                                 const double* Ax, int64_t nnz,
-                                std::string* err) {
+                                std::string* err, int64_t batch) {
   uint64_t h = fnv1a(Ax, nnz * sizeof(double), 14695981039346656037ULL);
   UmfNumPtr hit = find_or_claim_factor(*pat, Ax, nnz, h, [] {});
   if (hit) return hit;
@@ -213,8 +214,10 @@ static UmfNumPtr umf_get_factor(const std::shared_ptr<UmfPattern>& pat,
   g_umf_num_factorizations.fetch_add(1, std::memory_order_relaxed);
   auto holder = std::make_shared<UmfNumericHolder>();
   holder->num = raw;
+  holder->bytes =
+      static_cast<size_t>(Info[UMFPACK_NUMERIC_SIZE] * Info[UMFPACK_SIZE_OF_UNIT]);
   holder->rcond = Info[UMFPACK_RCOND];
-  cache_factor(*pat, g_umf_cache_cap, h, Ax, nnz, holder);
+  cache_factor(*pat, g_umf_cache_limit, batch, h, Ax, nnz, holder);
   return holder;
 }
 
@@ -320,8 +323,8 @@ struct UmfBackend {
   }
   static std::shared_ptr<Holder> factor(const std::shared_ptr<Pattern>& pat,
                                         const double* Ax, int64_t nnz,
-                                        std::string* err) {
-    return umf_get_factor(pat, Ax, nnz, err);
+                                        std::string* err, int64_t batch = 1) {
+    return umf_get_factor(pat, Ax, nnz, err, batch);
   }
   static ffi::Error solve(const Pattern&, Holder& num, bool trans, const double* b,
                           int64_t n, int64_t nrhs, double* x) {
@@ -338,9 +341,8 @@ struct UmfBackend {
 
 SPARSAX_DEFINE_LU_HANDLERS(SparsaxUmf, UmfBackend);
 
-void umf_set_cache_size(size_t cap) {
-  g_umf_cache_cap = cap;
-  trim_numeric_caches(g_umf_reg_mtx, g_umf_registry, cap);
+void umf_set_cache_size(int64_t cap) {
+  trim_numeric_caches(g_umf_reg_mtx, g_umf_registry, g_umf_cache_limit.set(cap));
 }
 
 // Each pattern owns its numeric cache, so its factors are freed once no in-flight

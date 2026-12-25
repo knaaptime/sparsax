@@ -81,7 +81,7 @@ KLU factor tokens
 The non-symmetric analogue of the CHOLMOD factor tokens: factor general ``A``
 once via KLU, then issue an unbounded sequence of solves (``A x = b`` or
 ``A^T x = b``) and a logdet against the held factor. The token holds a strong
-reference to the numeric factor, so the per-pattern LRU cannot evict it while
+reference to the numeric factor, so the per-pattern cache cannot evict it while
 the token is live. Not differentiable.
 
 .. autosummary::

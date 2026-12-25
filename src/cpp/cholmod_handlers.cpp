@@ -88,7 +88,7 @@ static ffi::Error SolveBatchedF64Impl(ffi::Buffer<ffi::S32> Ai,
   int64_t bstride = n * nrhs;
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e);
+    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     if (!num->L) {
       fill_nan(xd + s * bstride, bstride);
@@ -156,7 +156,7 @@ static ffi::Error LogdetBatchedF64Impl(ffi::Buffer<ffi::S32> Ai,
   double* od = out->typed_data();
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e);
+    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     od[s] = num->logdet;
     return "";
@@ -217,7 +217,7 @@ static ffi::Error RcondBatchedF64Impl(ffi::Buffer<ffi::S32> Ai,
   double* od = out->typed_data();
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e);
+    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     od[s] = chol_rcond_of(*num);
     return "";
@@ -417,7 +417,7 @@ static ffi::Error FactorSolveBatchedF64Impl(
   const double* Axd = Ax.typed_data();
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e);
+    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     std::vector<const double*> bptr(K);
     std::vector<double*> xptr(K);
@@ -496,7 +496,7 @@ static ffi::Error FactorF64Impl(ffi::Buffer<ffi::S32> Ai,
   if (!pat) return ffi::Error::InvalidArgument(err);
   CholNumPtr num = chol_get_factor(pat, Ax.typed_data(), nnz, &err);
   if (!num) return ffi::Error::Internal(err);
-  g_chol_tokens.issue({pat, num}, token->typed_data());
+  g_chol_tokens.issue({pat, num}, g_chol_tokens.reserve(1), 0, token->typed_data());
   return ffi::Error::Success();
 }
 
@@ -519,11 +519,12 @@ static ffi::Error FactorBatchedF64Impl(ffi::Buffer<ffi::S32> Ai,
   if (!pat) return ffi::Error::InvalidArgument(err);
   const double* Axd = Ax.typed_data();
   int64_t* td = token->typed_data();
+  const TokenKeys keys = g_chol_tokens.reserve(batch);
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e);
+    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
-    g_chol_tokens.issue({pat, num}, td + s * 2);
+    g_chol_tokens.issue({pat, num}, keys, s, td + s * 2);
     return "";
   });
   if (!err.empty()) return ffi::Error::Internal(err);
@@ -733,7 +734,7 @@ static ffi::Error SelinvBatchedF64Impl(ffi::Buffer<ffi::S32> Ai,
   double* zd = z->typed_data();
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e);
+    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     if (!num->L) {
       fill_nan(zd + s * nnz, nnz);

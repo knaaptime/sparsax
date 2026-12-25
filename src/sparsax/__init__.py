@@ -174,33 +174,46 @@ def _solve_as_columns(solve, b, n_axis=1):
     return jnp.moveaxis(x.reshape(b.shape[1:] + (b.shape[0],)), -1, 0)
 
 
+# jax.jit for a native call.  A call made outside jit would otherwise trace and
+# dispatch each of its operations again every time -- about 2 ms for a solve, whatever
+# its size, against 10 us compiled.  inline leaves an enclosing jit's program as it was.
+#
+# Convert arguments with jnp.asarray before they get here, though it costs more than
+# the call.  Compiled code may read a numpy argument in place, and it runs after the
+# call returns, so a caller that reuses its array would change a solve under way.
+_compiled = functools.partial(jax.jit, inline=True)
+
+
+def _first_row(rows):
+    """Row 0 of a batched index array, or an error if another row differs."""
+    call = jax.ffi.ffi_call(
+        "sparsax_shared_pattern_s32",
+        jax.ShapeDtypeStruct(rows.shape[1:], rows.dtype),
+        vmap_method="broadcast_all",
+    )
+    return call(rows)
+
+
 def _share_pattern(Ai, Aj, Ai_batched, Aj_batched):
-    """Collapse a batched-but-uniform COO pattern back to a single pattern.
+    """Collapse a batch of copies of one COO pattern back to the pattern.
 
-    The sparsity pattern is shared across a vmap batch by contract — only the
-    values ``Ax`` and the right-hand sides may vary. Callers therefore normally
-    pass ``Ai``/``Aj`` as unbatched constants and these rules leave them alone.
+    A ``vmap`` batch shares one sparsity pattern: the factorization cache and the
+    batched handlers are built around a single symbolic analysis, and only ``Ax`` and
+    the right-hand sides may vary.  Callers normally pass ``Ai`` and ``Aj`` unbatched.
 
-    They can nevertheless *arrive* batched: batching a ``lax.cond`` or
-    ``lax.scan`` lifts everything the branch/body closes over into the batch,
-    including loop-invariant constants. So a perfectly ordinary
+    Copies still arrive batched, because batching a ``lax.cond`` or ``lax.scan``
+    lifts everything its body closes over into the batch.  So an ordinary
 
         jax.vmap(lambda ...: lax.cond(p, lambda _: solve(Ai, Aj, Ax, b), ...))
 
-    hands this rule a ``[B, n_nz]`` pattern whose rows are all identical. Before
-    this was handled, that surfaced as a confusing downstream failure — a shape
-    mismatch inside the FFI, or an outright "cannot vmap over the sparsity
-    pattern" error — for code that never asked to vary the pattern at all.
-
-    Since a batched pattern can only be a broadcast of one pattern under the
-    contract, take row 0. Genuinely per-element patterns remain unsupported (the
-    factorization cache and the batched FFI handlers are both built around one
-    shared symbolic analysis); passing them silently uses the first.
+    hands these rules a ``[B, n_nz]`` pattern whose rows are all equal.  Whether they
+    are is known only at run time, so a native call compares them, and raises if a
+    batch really does mix patterns.
     """
     if Ai_batched:
-        Ai = Ai[0]
+        Ai = _first_row(Ai)
     if Aj_batched:
-        Aj = Aj[0]
+        Aj = _first_row(Aj)
     return Ai, Aj
 
 
@@ -292,8 +305,8 @@ def _matrix_call(target, batched_target, n, element_shape, dtype):
             return single(Ai, Aj, Ax), False
         return batched(Ai, Aj, Ax), True
 
-    _NESTABLE[key] = single
-    return single
+    call = _NESTABLE[key] = _compiled(single)
+    return call
 
 
 def _token_logdet_call(target, batched_target):
@@ -323,8 +336,8 @@ def _token_logdet_call(target, batched_target):
     def _single_vmap(axis_size, in_batched, token):
         return batched(token), True
 
-    _NESTABLE[target] = single
-    return single
+    call = _NESTABLE[target] = _compiled(single)
+    return call
 
 
 def _token_solve_batched(target, attr):
@@ -417,7 +430,7 @@ def _make_solve_dispatch(mode):
 def _solve_ffi(Ai, Aj, Ax, b, mode):
     dispatch = _DISPATCH.get(mode)
     if dispatch is None:
-        dispatch = _DISPATCH[mode] = _make_solve_dispatch(mode)
+        dispatch = _DISPATCH[mode] = _compiled(_make_solve_dispatch(mode))
     return dispatch(Ai, Aj, Ax, b)
 
 
@@ -473,6 +486,23 @@ def _implicit_solve(Ai, Aj, Ax, b, solve, transpose_solve=None, upper=False):
     )
 
 
+@_compiled
+def _solve_spd(Ai, Aj, Ax, b):
+    # AD by implicit differentiation (see _implicit_solve).  For the
+    # gradient this reproduces the classic rule -- v = A^{-1} g gives db = v
+    # and, for a stored upper-triangle entry (i, j), dAx = -(v_i x_j + v_j x_i)
+    # (i < j) or -v_i x_i (i == j), with ignored lower-triangle entries zero --
+    # and it extends to derivatives of any order.
+    return _implicit_solve(
+        Ai,
+        Aj,
+        Ax,
+        b,
+        solve=lambda Ax_, r: _solve_ffi(Ai, Aj, Ax_, r, MODE_A),
+        upper=True,
+    )
+
+
 def solve(Ai, Aj, Ax, b, mode=MODE_A):
     """Solve ``A x = b`` for symmetric positive definite sparse ``A``.
 
@@ -515,19 +545,7 @@ def solve(Ai, Aj, Ax, b, mode=MODE_A):
         # through them is not defined.
         return _solve_ffi(Ai, Aj, Ax, b, mode)
 
-    # AD by implicit differentiation (see _implicit_solve).  For the
-    # gradient this reproduces the classic rule -- v = A^{-1} g gives db = v
-    # and, for a stored upper-triangle entry (i, j), dAx = -(v_i x_j + v_j x_i)
-    # (i < j) or -v_i x_i (i == j), with ignored lower-triangle entries zero --
-    # and it extends to derivatives of any order.
-    return _implicit_solve(
-        Ai,
-        Aj,
-        Ax,
-        b,
-        solve=lambda Ax_, r: _solve_ffi(Ai, Aj, Ax_, r, MODE_A),
-        upper=True,
-    )
+    return _solve_spd(Ai, Aj, Ax, b)
 
 
 # --- KLU: sparse LU for non-symmetric A (e.g. A = I - rho W) ---------------
@@ -579,8 +597,23 @@ def _make_lu_dispatch(trans):
 def _lu_solve_ffi(Ai, Aj, Ax, b, trans):
     dispatch = _LU_DISPATCH.get(trans)
     if dispatch is None:
-        dispatch = _LU_DISPATCH[trans] = _make_lu_dispatch(trans)
+        dispatch = _LU_DISPATCH[trans] = _compiled(_make_lu_dispatch(trans))
     return dispatch(Ai, Aj, Ax, b)
+
+
+@_compiled
+def _lu_solve_general(Ai, Aj, Ax, b):
+    # AD by implicit differentiation (see _implicit_solve); the adjoint
+    # system A^T v = g reuses the same cached factor (trans=1).  The gradient
+    # is db = v, dAx[k] = -v_i x_j for COO entry k at (i, j).
+    return _implicit_solve(
+        Ai,
+        Aj,
+        Ax,
+        b,
+        solve=lambda Ax_, r: _lu_solve_ffi(Ai, Aj, Ax_, r, 0),
+        transpose_solve=lambda Ax_, r: _lu_solve_ffi(Ai, Aj, Ax_, r, 1),
+    )
 
 
 def lu_solve(Ai, Aj, Ax, b):
@@ -620,17 +653,7 @@ def lu_solve(Ai, Aj, Ax, b):
             f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
         )
 
-    # AD by implicit differentiation (see _implicit_solve); the adjoint
-    # system A^T v = g reuses the same cached factor (trans=1).  The gradient
-    # is db = v, dAx[k] = -v_i x_j for COO entry k at (i, j).
-    return _implicit_solve(
-        Ai,
-        Aj,
-        Ax,
-        b,
-        solve=lambda Ax_, r: _lu_solve_ffi(Ai, Aj, Ax_, r, 0),
-        transpose_solve=lambda Ax_, r: _lu_solve_ffi(Ai, Aj, Ax_, r, 1),
-    )
+    return _lu_solve_general(Ai, Aj, Ax, b)
 
 
 def lu_solve_bcoo(A, b):
@@ -650,7 +673,7 @@ def lu_solve_bcoo(A, b):
 # of the CHOLMOD factor / solve_factor / logdet_factor token primitives: hold a
 # KLU numeric factor open across an unbounded sequence of solves + a logdet
 # without re-hashing Ax or refactoring. The token holds a strong shared_ptr to
-# the numeric factor, so the per-pattern LRU cannot evict it while the token is
+# the numeric factor, so the per-pattern cache cannot evict it while the token is
 # live. This expresses the recurrence V_{j+1} = A^{-1}(G V_j) that lu_solve
 # cannot (the next solve's RHS depends on the previous solve's output).
 
@@ -673,7 +696,7 @@ def lu_logdet(Ai, Aj, Ax, n):
     correction), an ``O(n)`` C-side sum. Use it when ``A`` is not symmetric
     positive definite — e.g. ``A = I - rho W`` for a row-standardised spatial
     weights matrix ``W``. Works inside ``@jax.jit`` / ``lax.scan``; shares the
-    per-pattern LRU factor cache with :func:`lu_solve`, so a ``lu_solve`` and a
+    per-pattern factor cache with :func:`lu_solve`, so a ``lu_solve`` and a
     ``lu_logdet`` with identical values factorize only once.
 
     Not differentiable (the non-symmetric logdet gradient is the full selected
@@ -810,7 +833,7 @@ def lu_factor(Ai, Aj, Ax, n):
     in the extension's token table. Pass it to :func:`lu_solve_factor` and
     :func:`lu_logdet_factor` to issue an unbounded sequence of solves and a
     logdet against the same factor — no refactoring and no per-call re-hash of
-    ``Ax``. The per-pattern LRU cannot evict the factor while the token is live.
+    ``Ax``. The per-pattern cache cannot evict the factor while the token is live.
 
     This is the recurrence primitive that :func:`lu_solve` cannot express:
     ``V_{j+1} = A^{-1}(G V_j)`` (a shift-invert Krylov basis for a
@@ -906,7 +929,7 @@ def lu_solve_factor(token, b, trans=False):
     key = 1 if trans else 0
     dispatch = _LU_SF_DISPATCH.get(key)
     if dispatch is None:
-        dispatch = _LU_SF_DISPATCH[key] = _make_lu_solve_factor_dispatch(key)
+        dispatch = _LU_SF_DISPATCH[key] = _compiled(_make_lu_solve_factor_dispatch(key))
     return dispatch(token, b)
 
 
@@ -944,7 +967,7 @@ def lu_logdet_factor(token):
 # --- UMFPACK: the second sparse-LU backend for non-symmetric A --------------
 #
 # Same shape as the KLU functions above — COO in, pattern-keyed symbolic cache,
-# an LRU of numeric factors, one native call per vmap batch — but backed by
+# a cache of numeric factors, one native call per vmap batch — but backed by
 # SuiteSparse UMFPACK instead of KLU. Which of the two is faster depends on how
 # dense the graph is, and the difference is large in both directions:
 #
@@ -1006,8 +1029,21 @@ def _make_umf_dispatch(trans):
 def _umf_solve_ffi(Ai, Aj, Ax, b, trans):
     dispatch = _UMF_DISPATCH.get(trans)
     if dispatch is None:
-        dispatch = _UMF_DISPATCH[trans] = _make_umf_dispatch(trans)
+        dispatch = _UMF_DISPATCH[trans] = _compiled(_make_umf_dispatch(trans))
     return dispatch(Ai, Aj, Ax, b)
+
+
+@_compiled
+def _umf_solve_general(Ai, Aj, Ax, b):
+    # Same AD as lu_solve, with UMFPACK's transpose solve on the cached factor.
+    return _implicit_solve(
+        Ai,
+        Aj,
+        Ax,
+        b,
+        solve=lambda Ax_, r: _umf_solve_ffi(Ai, Aj, Ax_, r, 0),
+        transpose_solve=lambda Ax_, r: _umf_solve_ffi(Ai, Aj, Ax_, r, 1),
+    )
 
 
 def umf_solve(Ai, Aj, Ax, b):
@@ -1054,15 +1090,7 @@ def umf_solve(Ai, Aj, Ax, b):
             f"{Ai.shape}, {Aj.shape}, {Ax.shape}"
         )
 
-    # Same AD as lu_solve, with UMFPACK's transpose solve on the cached factor.
-    return _implicit_solve(
-        Ai,
-        Aj,
-        Ax,
-        b,
-        solve=lambda Ax_, r: _umf_solve_ffi(Ai, Aj, Ax_, r, 0),
-        transpose_solve=lambda Ax_, r: _umf_solve_ffi(Ai, Aj, Ax_, r, 1),
-    )
+    return _umf_solve_general(Ai, Aj, Ax, b)
 
 
 def umf_solve_bcoo(A, b):
@@ -1093,7 +1121,7 @@ def umf_logdet(Ai, Aj, Ax, n):
     over ``n`` terms and is the more accurate at large ``n``. This is the SAR
     Jacobian ``log|I - rho W|`` for a directed ``W``.
 
-    Shares the per-pattern LRU factor cache with :func:`umf_solve`, so an
+    Shares the per-pattern factor cache with :func:`umf_solve`, so an
     ``umf_solve`` and an ``umf_logdet`` at identical values factorize once.
 
     Not differentiable — the non-symmetric logdet gradient is the full selected
@@ -1298,7 +1326,7 @@ def umf_factor(Ai, Aj, Ax, n):
     ``int64[2]`` array carrying a strong reference to a UMFPACK numeric factor
     held in the extension's token table; pass it to :func:`umf_solve_factor` and
     :func:`umf_logdet_factor` to issue an unbounded sequence of solves and a
-    logdet against the same factor. The per-pattern LRU cannot evict the factor
+    logdet against the same factor. The per-pattern cache cannot evict the factor
     while the token is live.
 
     Not differentiable. Use :func:`umf_solve` when gradients are needed.
@@ -1384,7 +1412,9 @@ def umf_solve_factor(token, b, trans=False):
     key = 1 if trans else 0
     dispatch = _UMF_SF_DISPATCH.get(key)
     if dispatch is None:
-        dispatch = _UMF_SF_DISPATCH[key] = _make_umf_solve_factor_dispatch(key)
+        dispatch = _UMF_SF_DISPATCH[key] = _compiled(
+            _make_umf_solve_factor_dispatch(key)
+        )
     return dispatch(token, b)
 
 
@@ -1413,30 +1443,31 @@ def umf_logdet_factor(token):
     return _umf_logdet_factor_ffi(token)
 
 
+def _cache_size_code(n):
+    # The native setters take a negative size to mean the default.
+    return -1 if n is None else max(1, int(n))
+
+
 def set_lu_cache_size(n):
     """Set how many KLU numeric factors are retained per sparsity pattern.
 
-    The LU factor cache is content-addressed on the COO values. For a vmapped
-    factor-once-solve-many sweep to reuse each chain's factorization across the
-    several solves (rather than refactor on every call), the cache must hold at
-    least as many factors as the vmap batch size (number of chains). Default 32.
+    The LU counterpart of :func:`set_num_cache_size`, with the same default and the
+    same meaning of ``None``.
     """
-    _cpp.set_lu_cache_size(int(n))
+    _cpp.set_lu_cache_size(_cache_size_code(n))
 
 
 def set_umf_cache_size(n):
     """Set how many UMFPACK numeric factors are retained per sparsity pattern.
 
-    The UMFPACK counterpart of :func:`set_lu_cache_size`, with the same rule:
-    the cache is content-addressed on the COO values, so a vmapped
-    factor-once-solve-many sweep must be able to hold one factor per batch
-    element or it silently refactors on every call. Default 32.
+    The UMFPACK counterpart of :func:`set_num_cache_size`, with the same default and
+    the same meaning of ``None``.
     """
-    _cpp.set_umf_cache_size(int(n))
+    _cpp.set_umf_cache_size(_cache_size_code(n))
 
 
 def set_num_cache_size(n):
-    """Cap the value-keyed numeric-factor cache per CHOLMOD pattern (default 32).
+    """Cap the value-keyed numeric-factor cache per CHOLMOD pattern.
 
     Every CHOLMOD call — :func:`solve`, :func:`logdet`, :func:`factor_solve`,
     :func:`factor` and the rest — takes its factor from a per-pattern cache keyed
@@ -1446,22 +1477,34 @@ def set_num_cache_size(n):
     only :func:`clear_cache` does. Each entry is a whole Cholesky factor, so the
     cap bounds memory.
 
-    As with :func:`set_lu_cache_size`, hold at least one factor per ``vmap``
-    batch element: a ``vmap(value_and_grad(logp))`` over more chains than the cap
-    silently refactors on every solve and logdet within an evaluation.
+    A ``vmap(value_and_grad(logp))`` asks for each chain's factor several times, so
+    it needs room for one factor per chain, or every solve and logdet within an
+    evaluation refactors. By default the cache makes that room: it holds 32 factors
+    per pattern, or a whole ``vmap`` batch if that is larger and the batch's factors
+    take no more than 1 GiB together. The room stays until :func:`clear_cache` or a
+    new size.
+
+    Args:
+        n: the most factors to hold per pattern, whatever the batch size, or
+            ``None`` to restore the default.
     """
-    _cpp.set_num_cache_size(int(n))
+    _cpp.set_num_cache_size(_cache_size_code(n))
 
 
 def set_token_cache_size(n):
-    """Keep at most ``n`` factor tokens per backend (default 64).
+    """Release a factor token once its backend has issued ``n`` newer ones (default 64).
 
     :func:`factor`, :func:`lu_factor` and :func:`umf_factor` return tokens that
     pin their numeric factor.  Tokens are plain arrays with no destructor, so
-    sparsax keeps only each backend's ``n`` newest and releases the rest; a
+    sparsax keeps only each backend's newest and releases the rest; a
     released token raises a "stale factor token" error when used.  Hold a
-    token across at most ``n`` newer factorizations of that backend, or raise
+    token across fewer than ``n`` newer factorizations of that backend, or raise
     ``n`` (at the cost of up to ``n`` resident factors).
+
+    The tokens of one ``vmap(factor)`` do not count against each other, so a batch
+    of any size is usable when it is returned.  They do count against earlier
+    calls: to use ``k`` batches of ``B`` tokens together, ``n`` must exceed
+    ``(k - 1) * B``.
     """
     _cpp.set_token_cache_size(int(n))
 
@@ -1484,6 +1527,33 @@ def _selinv_ffi(Ai, Aj, Ax, n):
         lambda Ai_: Ai_.shape,
         jnp.float64,
     )(Ai, Aj, Ax)
+
+
+# AD of logdet.  log|A| depends on Ax only through A: d log|A| = tr(A^{-1} dA), and
+# for a stored upper-triangle value at (i, j), which sets both A_ij and A_ji, the
+# sensitivity is (A^{-1})_ij + (A^{-1})_ji = 2 (A^{-1})_ij; a diagonal value
+# contributes (A^{-1})_ii once; ignored lower-triangle entries get zero.
+#
+# The rule takes the pattern as an argument and must not close over it.  Under
+# grad(jit(f)), a scan or a checkpoint, Ai and Aj are tracers, and they are dead by
+# the time the backward pass runs.
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
+def _logdet_vjp(Ai, Aj, Ax, n):
+    return _logdet_ffi(Ai, Aj, Ax, n)
+
+
+def _logdet_fwd(Ai, Aj, Ax, n):
+    return _logdet_ffi(Ai, Aj, Ax, n), (Ai, Aj, Ax)
+
+
+def _logdet_bwd(n, saved, g):
+    Ai, Aj, Ax = saved
+    z = _selinv_ffi(Ai, Aj, Ax, n)
+    return None, None, g * jnp.where(Ai == Aj, z, jnp.where(Ai < Aj, 2.0 * z, 0.0))
+
+
+_logdet_vjp.defvjp(_logdet_fwd, _logdet_bwd)
+_logdet_spd = _compiled(_logdet_vjp, static_argnames="n")
 
 
 def rcond(Ai, Aj, Ax, n):
@@ -1582,24 +1652,7 @@ def logdet(Ai, Aj, Ax, n):
     Ax = jnp.asarray(Ax, jnp.float64)
     n = int(n)
 
-    # AD: log|A| depends on Ax only through A. d log|A| = tr(A^{-1} dA), and for
-    # a stored upper-triangle value at (i, j) that sets both A_ij and A_ji the
-    # sensitivity is (A^{-1})_ij + (A^{-1})_ji = 2 (A^{-1})_ij; a diagonal value
-    # contributes (A^{-1})_ii once; ignored lower-triangle entries get zero.
-    @jax.custom_vjp
-    def _logdet_a(Ax):
-        return _logdet_ffi(Ai, Aj, Ax, n)
-
-    def _fwd(Ax):
-        return _logdet_ffi(Ai, Aj, Ax, n), Ax
-
-    def _bwd(Ax_saved, g):
-        z = _selinv_ffi(Ai, Aj, Ax_saved, n)
-        dAx = g * jnp.where(Ai == Aj, z, jnp.where(Ai < Aj, 2.0 * z, 0.0))
-        return (dAx,)
-
-    _logdet_a.defvjp(_fwd, _bwd)
-    return _logdet_a(Ax)
+    return _logdet_spd(Ai, Aj, Ax, n)
 
 
 # factor_solve dispatchers, cached by (mode_chain, chain_lens, want_logdet, n).
@@ -1607,42 +1660,54 @@ _FS_DISPATCH = {}
 
 
 def _make_factor_solve_dispatch(mode_chain, chain_lens, want_logdet, n):
-    mc = np.asarray(mode_chain, np.int64)
-    cl = np.asarray(chain_lens, np.int64)
-    wl = np.int64(1 if want_logdet else 0)
-    nn = np.int64(n)
+    attrs = {
+        "mode_chain": np.asarray(mode_chain, np.int64),
+        "chain_lens": np.asarray(chain_lens, np.int64),
+        "want_logdet": np.int64(1 if want_logdet else 0),
+        "n": np.int64(n),
+    }
 
-    def _out_shapes(bs, batch=None):
+    def native(target, Ai, Aj, Ax, bs):
         shapes = [jax.ShapeDtypeStruct(b.shape, b.dtype) for b in bs]
         if want_logdet:
-            ld_shape = () if batch is None else (batch,)
-            shapes.append(jax.ShapeDtypeStruct(ld_shape, jnp.float64))
-        return shapes
+            shapes.append(jax.ShapeDtypeStruct(Ax.shape[:-1], jnp.float64))
+        return tuple(jax.ffi.ffi_call(target, shapes)(Ai, Aj, Ax, *bs, **attrs))
 
-    def _unbatched(Ai, Aj, Ax, bs):
-        call = jax.ffi.ffi_call("sparsax_factor_solve_f64", _out_shapes(bs))
-        return tuple(
-            call(Ai, Aj, Ax, *bs, mode_chain=mc, chain_lens=cl, want_logdet=wl, n=nn)
-        )
+    def spread(axis_size, x, is_batched):
+        return x if is_batched else jnp.broadcast_to(x, (axis_size,) + x.shape)
 
-    dispatch = jax.custom_batching.custom_vmap(_unbatched)
+    @jax.custom_batching.custom_vmap
+    def batched(Ai, Aj, Ax, bs):
+        return native("sparsax_factor_solve_batched_f64", Ai, Aj, Ax, bs)
 
-    @dispatch.def_vmap
-    def _rule(axis_size, in_batched, Ai, Aj, Ax, bs):
+    @batched.def_vmap
+    def _batched_vmap(axis_size, in_batched, Ai, Aj, Ax, bs):
+        # An outer vmap merges into the batch axis, as in _nestable.
         Ai_b, Aj_b, Ax_b, bs_b = in_batched
         Ai, Aj = _share_pattern(Ai, Aj, Ai_b, Aj_b)
-        if not Ax_b:
-            Ax = jnp.broadcast_to(Ax, (axis_size,) + Ax.shape)
-        bs = tuple(
-            b if bb else jnp.broadcast_to(b, (axis_size,) + b.shape)
-            for b, bb in zip(bs, bs_b)
+        Ax = spread(axis_size, Ax, Ax_b)
+        bs = [spread(axis_size, b, bb) for b, bb in zip(bs, bs_b)]
+        outer, inner = Ax.shape[:2]
+        outs = batched(
+            Ai,
+            Aj,
+            Ax.reshape((outer * inner,) + Ax.shape[2:]),
+            tuple(b.reshape((outer * inner,) + b.shape[2:]) for b in bs),
         )
-        call = jax.ffi.ffi_call(
-            "sparsax_factor_solve_batched_f64", _out_shapes(bs, axis_size)
-        )
-        outs = tuple(
-            call(Ai, Aj, Ax, *bs, mode_chain=mc, chain_lens=cl, want_logdet=wl, n=nn)
-        )
+        outs = tuple(x.reshape((outer, inner) + x.shape[1:]) for x in outs)
+        return outs, (True,) * len(outs)
+
+    @jax.custom_batching.custom_vmap
+    def dispatch(Ai, Aj, Ax, bs):
+        return native("sparsax_factor_solve_f64", Ai, Aj, Ax, bs)
+
+    @dispatch.def_vmap
+    def _dispatch_vmap(axis_size, in_batched, Ai, Aj, Ax, bs):
+        Ai_b, Aj_b, Ax_b, bs_b = in_batched
+        Ai, Aj = _share_pattern(Ai, Aj, Ai_b, Aj_b)
+        Ax = spread(axis_size, Ax, Ax_b)
+        bs = tuple(spread(axis_size, b, bb) for b, bb in zip(bs, bs_b))
+        outs = batched(Ai, Aj, Ax, bs)
         return outs, (True,) * len(outs)
 
     return dispatch
@@ -1713,7 +1778,7 @@ def factor_solve(Ai, Aj, Ax, rhs, want_logdet=False, n=None):
     key = (tuple(mode_chain), tuple(chain_lens), bool(want_logdet), n)
     dispatch = _FS_DISPATCH.get(key)
     if dispatch is None:
-        dispatch = _FS_DISPATCH[key] = _make_factor_solve_dispatch(*key)
+        dispatch = _FS_DISPATCH[key] = _compiled(_make_factor_solve_dispatch(*key))
 
     outs = list(dispatch(Ai, Aj, Ax, tuple(bs)))
     if want_logdet:
@@ -1828,13 +1893,6 @@ def factor(Ai, Aj, Ax, n):
     return _factor_ffi(Ai, Aj, Ax, int(n))
 
 
-def _solve_factor_ffi(token, b, mode):
-    call = jax.ffi.ffi_call(
-        "sparsax_solve_factor_f64", jax.ShapeDtypeStruct(b.shape, b.dtype)
-    )
-    return call(token, b, mode=np.int64(mode))
-
-
 # One custom_vmap-wrapped dispatcher per solve mode: unbatched normally, but
 # under vmap it routes to the batched handler so the batch loop runs in C++.
 # This mirrors the solve() dispatcher and lets vmap over b (one factor, many
@@ -1902,7 +1960,7 @@ def solve_factor(token, b, mode=MODE_A):
         raise ValueError(f"b must be 1D or 2D, got shape {b.shape}")
     dispatch = _SF_DISPATCH.get(mode)
     if dispatch is None:
-        dispatch = _SF_DISPATCH[mode] = _make_solve_factor_dispatch(mode)
+        dispatch = _SF_DISPATCH[mode] = _compiled(_make_solve_factor_dispatch(mode))
     return dispatch(token, b)
 
 

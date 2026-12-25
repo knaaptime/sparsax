@@ -9,6 +9,7 @@ shrink the caches so every call recycles, and pin the results to dense algebra.
 import subprocess
 import sys
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
 
 import jax
 
@@ -34,9 +35,9 @@ def tiny_caches():
     sparsax.set_umf_cache_size(2)
     sparsax.set_num_cache_size(2)
     yield
-    sparsax.set_lu_cache_size(32)
-    sparsax.set_umf_cache_size(32)
-    sparsax.set_num_cache_size(32)
+    sparsax.set_lu_cache_size(None)
+    sparsax.set_umf_cache_size(None)
+    sparsax.set_num_cache_size(None)
     sparsax.clear_cache()
 
 
@@ -145,7 +146,8 @@ def test_token_tables_are_bounded(backend):
         sparsax.clear_cache()
 
 
-def test_default_cholmod_cache_gives_32_chains_one_factorization_each():
+@pytest.mark.parametrize("batch", [32, 100])
+def test_default_cholmod_cache_gives_each_chain_one_factorization(batch):
     """A vmapped value_and_grad must not evict a chain's factor mid-evaluation.
 
     One evaluation calls the factor several times (solve, logdet, the two
@@ -155,6 +157,8 @@ def test_default_cholmod_cache_gives_32_chains_one_factorization_each():
     """
     script = textwrap.dedent(
         """
+        import sys
+
         import jax
         jax.config.update("jax_enable_x64", True)
         import jax.numpy as jnp
@@ -172,20 +176,23 @@ def test_default_cholmod_cache_gives_32_chains_one_factorization_each():
             x = sparsax.solve(Ai, Aj, ax, b)
             return -0.5 * b @ x + 0.5 * sparsax.logdet(Ai, Aj, ax, n)
 
-        batch = 32
+        batch = int(sys.argv[1])
         f = jax.jit(jax.vmap(jax.value_and_grad(logp)))
         scales = 1.0 + 0.01 * jnp.arange(batch)
         jax.block_until_ready(f(scales))
         before = sparsax.factorization_count()
-        jax.block_until_ready(f(1.5 * scales))
+        jax.block_until_ready(f(3.0 * scales))  # no value in common with the first
         print(sparsax.factorization_count() - before)
         """
     )
     proc = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300
+        [sys.executable, "-c", script, str(batch)],
+        capture_output=True,
+        text=True,
+        timeout=300,
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
-    assert int(proc.stdout.strip()) == 32
+    assert int(proc.stdout.strip()) == batch
 
 
 @pytest.mark.parametrize(
@@ -222,5 +229,127 @@ def test_shrinking_a_cache_releases_what_no_longer_fits(solve, set_size):
         x = solve(Ai, Aj, 2.0 * Ax, b)
         np.testing.assert_allclose(x, np.linalg.solve(2.0 * A, b))
     finally:
-        set_size(32)
+        set_size(None)
         sparsax.clear_cache()
+
+
+BACKENDS = {
+    "cholmod": (
+        sparsax.solve,
+        sparsax.factor,
+        sparsax.solve_factor,
+        sparsax.set_num_cache_size,
+    ),
+    "klu": (
+        sparsax.lu_solve,
+        sparsax.lu_factor,
+        sparsax.lu_solve_factor,
+        sparsax.set_lu_cache_size,
+    ),
+    "umfpack": (
+        sparsax.umf_solve,
+        sparsax.umf_factor,
+        sparsax.umf_solve_factor,
+        sparsax.set_umf_cache_size,
+    ),
+}
+
+
+@pytest.fixture(params=BACKENDS)
+def backend(request):
+    yield BACKENDS[request.param]
+    BACKENDS[request.param][-1](None)
+    sparsax.set_token_cache_size(64)
+    sparsax.clear_cache()
+
+
+@pytest.fixture
+def tridiagonal():
+    A = 3.0 * np.eye(12) - np.eye(12, k=1) - np.eye(12, k=-1)
+    Ai, Aj = np.nonzero(A)
+    return Ai.astype(np.int32), Aj.astype(np.int32), jnp.asarray(A[Ai, Aj]), A
+
+
+class TestBatchLargerThanTheLimits:
+    """100 elements against defaults of 64 tokens and 32 cached factors."""
+
+    scales = jnp.linspace(1.0, 2.0, 100)
+
+    def test_every_token_is_usable(self, backend, tridiagonal):
+        _, factor, solve_factor, _ = backend
+        Ai, Aj, Ax, A = tridiagonal
+        tokens = jax.vmap(lambda s: factor(Ai, Aj, s * Ax, 12))(self.scales)
+        b = jnp.ones(12)
+        x = jax.vmap(solve_factor, (0, None))(tokens, b)
+        want = np.linalg.solve(A, b) / np.asarray(self.scales)[:, None]
+        np.testing.assert_allclose(x, want, rtol=1e-12)
+
+    def test_a_batch_expires_together(self, backend, tridiagonal):
+        """cap - 1 newer tokens leave all of an earlier batch; one more ends it."""
+        _, factor, solve_factor, _ = backend
+        Ai, Aj, Ax, _ = tridiagonal
+        b = jnp.ones(12)
+        sparsax.set_token_cache_size(3)
+        tokens = jax.vmap(lambda s: factor(Ai, Aj, s * Ax, 12))(self.scales)
+        factor(Ai, Aj, 3.0 * Ax, 12)
+        factor(Ai, Aj, 4.0 * Ax, 12)
+        for tok in (tokens[0], tokens[-1]):
+            solve_factor(tok, b).block_until_ready()
+        factor(Ai, Aj, 5.0 * Ax, 12).block_until_ready()
+        for tok in (tokens[0], tokens[-1]):
+            with pytest.raises(Exception, match="stale factor token"):
+                solve_factor(tok, b).block_until_ready()
+
+    def refactorizations(self, solve, Ai, Aj, Ax):
+        f = jax.vmap(lambda s: solve(Ai, Aj, s * Ax, jnp.ones(12)))
+        jax.block_until_ready(f(self.scales))
+        before = sparsax.factorization_count()
+        jax.block_until_ready(f(self.scales))
+        return sparsax.factorization_count() - before
+
+    def test_the_default_cache_holds_the_batch(self, backend, tridiagonal):
+        solve, _, _, set_size = backend
+        set_size(None)
+        assert self.refactorizations(solve, *tridiagonal[:3]) == 0
+
+    def test_a_size_set_by_the_user_is_a_bound(self, backend, tridiagonal):
+        solve, _, _, set_size = backend
+        set_size(32)
+        assert self.refactorizations(solve, *tridiagonal[:3]) >= 100 - 32
+
+    def test_none_restores_the_default(self, backend, tridiagonal):
+        solve, _, _, set_size = backend
+        set_size(4)
+        set_size(None)
+        assert self.refactorizations(solve, *tridiagonal[:3]) == 0
+
+    def test_threads_growing_one_cache_and_expiring_tokens(self, backend, tridiagonal):
+        """A token either solves its own system or says it is stale."""
+        solve, factor, solve_factor, set_size = backend
+        Ai, Aj, Ax, A = tridiagonal
+        b = jnp.ones(12)
+        x1 = np.linalg.solve(A, b)
+        set_size(None)
+        sparsax.set_token_cache_size(20)
+        make = jax.jit(jax.vmap(lambda s: factor(Ai, Aj, s * Ax, 12)))
+        use = jax.jit(jax.vmap(solve_factor, (0, None)))
+        direct = jax.jit(jax.vmap(lambda s: solve(Ai, Aj, s * Ax, b)))
+
+        def chain(seed):
+            rng = np.random.default_rng(seed)
+            solved = 0
+            for _ in range(15):
+                scales = rng.uniform(1.0, 2.0, 40)
+                want = x1 / scales[:, None]
+                np.testing.assert_allclose(direct(scales), want, rtol=1e-12)
+                try:
+                    x = np.asarray(use(make(scales), b))
+                except Exception as error:
+                    assert "stale factor token" in str(error)
+                    continue
+                np.testing.assert_allclose(x, want, rtol=1e-12)
+                solved += 1
+            return solved
+
+        with ThreadPoolExecutor(6) as pool:
+            assert sum(pool.map(chain, range(6))) > 0

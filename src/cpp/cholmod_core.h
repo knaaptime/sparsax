@@ -36,7 +36,7 @@ inline std::atomic<int> g_chol_supernodal{CHOLMOD_AUTO};  // set_supernodal
 constexpr int kCholOrderingAuto = -1;  // CHOLMOD's default: AMD, METIS if that is poor
 constexpr int kCholOrderingBest = -2;  // try AMD, METIS and NESDIS, keep the best
 inline std::atomic<int> g_chol_ordering{kCholOrderingAuto};
-inline std::atomic<size_t> g_chol_cache_cap{32};          // set_num_cache_size
+inline CacheLimit g_chol_cache_limit;                     // set_num_cache_size
 inline std::atomic<int64_t> g_num_factorizations{0};      // real refactors
 inline std::atomic<int64_t> g_num_ldl_conversions{0};     // Lldl copies built
 inline std::atomic<uint64_t> g_chol_generation{1};        // bumped by clear_cache
@@ -58,11 +58,16 @@ inline void chol_free_factor(cholmod_factor** L) {
 struct CholNumeric {
   cholmod_factor* L = nullptr;  // null: the factorization failed (on_failure="nan")
   double logdet = std::numeric_limits<double>::quiet_NaN();
+  size_t bytes = 0;
+  cholmod_factor** heir = nullptr;  // takes L on destruction (recycle_evicted_locked)
   std::mutex ldl_mtx;  // guards the one-time construction of Lldl
   cholmod_factor* Lldl = nullptr;
   bool factored() const { return L != nullptr; }
   ~CholNumeric() {
-    chol_free_factor(&L);
+    if (heir)
+      *heir = L;
+    else
+      chol_free_factor(&L);
     chol_free_factor(&Lldl);
   }
 };
@@ -84,7 +89,8 @@ struct CholPattern {
   std::mutex cache_mtx;
   std::vector<CholSlot> cache;
   FactorsInFlight in_flight;
-  size_t next = 0;  // round-robin eviction cursor
+  size_t next = 0;          // round-robin eviction cursor
+  size_t factor_bytes = 0;  // the last factor cached
   ~CholPattern() { chol_free_factor(&Lsym); }
 };
 
@@ -136,8 +142,9 @@ inline TokenTable<CholHeldFactor> g_chol_tokens(kTokenCholmod, "sparsax");
 
 std::shared_ptr<CholPattern> chol_get_pattern(const int32_t* Ai, const int32_t* Aj,
                                               int64_t nnz, int64_t n, std::string* err);
+// `batch` is how many elements the call has, and how many factors it wants kept.
 CholNumPtr chol_get_factor(const std::shared_ptr<CholPattern>& pat, const double* Ax,
-                           int64_t nnz, std::string* err);
+                           int64_t nnz, std::string* err, int64_t batch = 1);
 double factor_logdet(const cholmod_factor* L);
 ffi::Error chol_solve_one(cholmod_factor* L, int mode, const double* bdata, int64_t n,
                           int64_t nrhs, double* xdata);
@@ -145,7 +152,7 @@ ffi::Error chol_ensure_ldl(CholNumeric* num);
 ffi::Error chol_selinv(const CholPattern* pat, CholNumeric* num, int64_t nnz, double* z);
 
 // What the Python module needs.
-void chol_set_cache_size(size_t cap);
+void chol_set_cache_size(int64_t cap);  // negative: the default
 void chol_clear_cache();
 size_t chol_pattern_count();
 int64_t chol_factorizations();
