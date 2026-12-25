@@ -192,16 +192,27 @@ NB_MODULE(sparsax_cpp, m) {
 
   // Numeric factors retained per KLU pattern in the shared cache (>= the
   // distinct ρ touched per sweep across chains for Krylov-basis reuse to land).
-  m.def("set_lu_cache_size", [](size_t n) { klu_set_cache_size(n < 1 ? 1 : n); });
+  // A negative size restores the default, here and in the next two.
+  m.def("set_lu_cache_size", &klu_set_cache_size);
 
   // Same, for the UMFPACK numeric-factor cache.
-  m.def("set_umf_cache_size", [](size_t n) { umf_set_cache_size(n < 1 ? 1 : n); });
+  m.def("set_umf_cache_size", &umf_set_cache_size);
 
   // Newest factor tokens kept per backend (factor / lu_factor / umf_factor).
   m.def("set_token_cache_size", [](size_t n) { g_token_cap = n < 1 ? 1 : n; });
 
+  // Patterns kept per backend.  A negative size restores the default.
+  m.def("set_pattern_cache_size", [](int64_t n) {
+    const size_t cap = n < 0 ? kDefaultPatternCacheSize
+                             : static_cast<size_t>(std::max<int64_t>(1, n));
+    g_pattern_cap = cap;
+    chol_trim_patterns(cap);
+    klu_trim_patterns(cap);
+    umf_trim_patterns(cap);
+  });
+
   // Numeric factors retained per CHOLMOD pattern (default 32).
-  m.def("set_num_cache_size", [](size_t n) { chol_set_cache_size(n < 1 ? 1 : n); });
+  m.def("set_num_cache_size", &chol_set_cache_size);
 
   // Numpy-callable core, for non-JAX frontends (sparsax.pytensor).
   m.def("analysis_info", &analysis_info);

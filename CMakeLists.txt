@@ -29,6 +29,8 @@ if(APPLE)
             unset(SPARSAX_SDK_LINKS CACHE)
             check_cxx_source_compiles("${_link_probe}" SPARSAX_SDK_LINKS)
             if(SPARSAX_SDK_LINKS)
+                # Cached, as SPARSAX_SDK_LINKS is: a rebuild skips this search.
+                set(CMAKE_OSX_SYSROOT "${_sdk}" CACHE STRING "macOS SDK" FORCE)
                 message(STATUS "sparsax: the linker cannot read the default SDK; using ${_sdk}")
                 break()
             endif()
@@ -205,6 +207,7 @@ nanobind_add_module(sparsax_cpp NOMINSIZE
     src/cpp/cholmod_handlers.cpp
     src/cpp/ghk.cpp
     src/cpp/klu.cpp
+    src/cpp/shared_pattern.cpp
     src/cpp/umfpack.cpp)
 
 target_include_directories(sparsax_cpp PRIVATE ${XLA_FFI_INCLUDE_DIR})

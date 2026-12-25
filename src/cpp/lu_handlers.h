@@ -144,7 +144,7 @@ static ffi::Error LuSolveBatchedImpl(ffi::Buffer<ffi::S32> Ai,
   const int64_t bstride = n * nrhs;
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    auto num = B::factor(pat, Axd + s * nnz, nnz, &e);
+    auto num = B::factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     if (!num->factored()) {
       fill_nan(xd + s * bstride, bstride);
@@ -170,7 +170,7 @@ static ffi::Error LuFactorImpl(ffi::Buffer<ffi::S32> Ai, ffi::Buffer<ffi::S32> A
   if (!pat) return ffi::Error::InvalidArgument(err);
   auto num = B::factor(pat, Ax.typed_data(), nnz, &err);
   if (!num) return ffi::Error::Internal(err);
-  B::tokens().issue({pat, num}, token->typed_data());
+  B::tokens().issue({pat, num}, B::tokens().reserve(1), 0, token->typed_data());
   return ffi::Error::Success();
 }
 
@@ -187,11 +187,12 @@ static ffi::Error LuFactorBatchedImpl(ffi::Buffer<ffi::S32> Ai,
   if (!pat) return ffi::Error::InvalidArgument(err);
   const double* Axd = Ax.typed_data();
   int64_t* td = token->typed_data();
+  const TokenKeys keys = B::tokens().reserve(batch);
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    auto num = B::factor(pat, Axd + s * nnz, nnz, &e);
+    auto num = B::factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
-    B::tokens().issue({pat, num}, td + s * 2);
+    B::tokens().issue({pat, num}, keys, s, td + s * 2);
     return "";
   });
   if (!err.empty()) return ffi::Error::Internal(err);
@@ -209,9 +210,8 @@ static ffi::Error LuSolveFactorImpl(ffi::Buffer<ffi::S64> token,
   const int64_t nrhs = bdims.size() == 2 ? bdims[1] : 1;
   if (static_cast<int64_t>(token.element_count()) != 2)
     return lu_invalid<B>("factor token must be int64[2]");
-  std::string err = check_token_issuer(token.typed_data(), 1, B::kIssuer);
-  if (!err.empty()) return ffi::Error::InvalidArgument(err);
-  auto held = B::tokens().resolve(static_cast<uint64_t>(token.typed_data()[0]), &err);
+  std::string err;
+  auto held = B::tokens().resolve(token.typed_data(), &err);
   if (!held) return ffi::Error::InvalidArgument(err);
   if (!held->num) {
     fill_nan(x->typed_data(), n * nrhs);
@@ -223,7 +223,7 @@ static ffi::Error LuSolveFactorImpl(ffi::Buffer<ffi::S64> token,
                   x->typed_data());
 }
 
-// Two shapes: one token and a batch of b, or a token per element.
+// A token per element.  (One token and many b is a single multi-column solve.)
 template <class B>
 static ffi::Error LuSolveFactorBatchedImpl(ffi::Buffer<ffi::S64> token,
                                            ffi::Buffer<ffi::F64> b,
@@ -236,19 +236,13 @@ static ffi::Error LuSolveFactorBatchedImpl(ffi::Buffer<ffi::S64> token,
   const int64_t n = bdims[1];
   const int64_t nrhs = bdims.size() == 3 ? bdims[2] : 1;
   auto tdims = token.dimensions();
-  const bool token_batched =
-      tdims.size() == 2 && tdims[0] == batch && tdims[1] == 2;
-  const bool token_scalar = tdims.size() == 1 && tdims[0] == 2;
-  if (!token_batched && !token_scalar)
-    return lu_invalid<B>("token must be int64[2] or (batch, 2) matching b");
-  std::string err =
-      check_token_issuer(token.typed_data(), token_scalar ? 1 : batch, B::kIssuer);
-  if (!err.empty()) return ffi::Error::InvalidArgument(err);
-
+  if (tdims.size() != 2 || tdims[0] != batch || tdims[1] != 2)
+    return lu_invalid<B>("token must be (batch, 2) matching b");
   // Tokens resolve here, so that a bad one is an argument error before any work.
-  std::vector<std::shared_ptr<typename B::Held>> held(token_scalar ? 1 : batch);
+  std::string err;
+  std::vector<std::shared_ptr<typename B::Held>> held(batch);
   for (size_t i = 0; i < held.size(); ++i) {
-    held[i] = B::tokens().resolve(static_cast<uint64_t>(token.typed_data()[i * 2]), &err);
+    held[i] = B::tokens().resolve(token.typed_data() + i * 2, &err);
     if (!held[i]) return ffi::Error::InvalidArgument(err);
     if (held[i]->num) {
       err = check_token_rows(held[i]->pat->n, n);
@@ -260,7 +254,7 @@ static ffi::Error LuSolveFactorBatchedImpl(ffi::Buffer<ffi::S64> token,
   double* xd = x->typed_data();
   const int64_t bstride = n * nrhs;
   err = for_each_batch_element(batch, n, [&](int64_t s) -> std::string {
-    const typename B::Held& h = *held[token_scalar ? 0 : s];
+    const typename B::Held& h = *held[s];
     if (!h.num) {
       fill_nan(xd + s * bstride, bstride);
       return "";
@@ -307,7 +301,7 @@ static ffi::Error lu_read_factors_batched(ffi::Buffer<ffi::S32>& Ai,
   const double* Axd = Ax.typed_data();
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    auto num = B::factor(pat, Axd + s * nnz, nnz, &e);
+    auto num = B::factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     return read(pat.get(), num.get(), out + s * width);
   });
@@ -389,9 +383,8 @@ static ffi::Error LuLogdetFactorImpl(ffi::Buffer<ffi::S64> token,
                                      ffi::ResultBuffer<ffi::F64> out) {
   if (static_cast<int64_t>(token.element_count()) != 2)
     return lu_invalid<B>("factor token must be int64[2]");
-  std::string err = check_token_issuer(token.typed_data(), 1, B::kIssuer);
-  if (!err.empty()) return ffi::Error::InvalidArgument(err);
-  auto held = B::tokens().resolve(static_cast<uint64_t>(token.typed_data()[0]), &err);
+  std::string err;
+  auto held = B::tokens().resolve(token.typed_data(), &err);
   if (!held) return ffi::Error::InvalidArgument(err);
   err = lu_logdet_into<B>(held->pat.get(), held->num.get(), out->typed_data());
   if (!err.empty()) return ffi::Error::Internal(err);
@@ -405,12 +398,10 @@ static ffi::Error LuLogdetFactorBatchedImpl(ffi::Buffer<ffi::S64> token,
   if (tdims.size() != 2 || tdims[1] != 2)
     return lu_invalid<B>("batched token must be (batch, 2)");
   const int64_t batch = tdims[0];
-  std::string err = check_token_issuer(token.typed_data(), batch, B::kIssuer);
-  if (!err.empty()) return ffi::Error::InvalidArgument(err);
+  std::string err;
   double* od = out->typed_data();
   for (int64_t s = 0; s < batch; ++s) {
-    auto held =
-        B::tokens().resolve(static_cast<uint64_t>(token.typed_data()[s * 2]), &err);
+    auto held = B::tokens().resolve(token.typed_data() + s * 2, &err);
     if (!held) return ffi::Error::InvalidArgument(err);
     err = lu_logdet_into<B>(held->pat.get(), held->num.get(), od + s);
     if (!err.empty()) return ffi::Error::Internal(err);

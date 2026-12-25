@@ -54,9 +54,8 @@ static cholmod_sparse chol_upper_view(CholPattern* p, double* x) {
 }
 
 // Build the upper-triangular CSC structure (sorted, duplicates merged) and run
-// cholmod_analyze.  Caller holds g_chol_reg_mtx.  Returns nullptr and sets
-// `err` on failure.
-static std::shared_ptr<CholPattern> chol_create_pattern_locked(
+// cholmod_analyze.  Returns nullptr and sets `err` on failure.
+static std::shared_ptr<CholPattern> chol_create_pattern(
     const int32_t* Ai, const int32_t* Aj, int64_t nnz, int64_t n,
     std::string* err) {
   for (int64_t k = 0; k < nnz; ++k) {
@@ -80,8 +79,20 @@ static std::shared_ptr<CholPattern> chol_create_pattern_locked(
   };
   std::vector<Trip> upper;
   upper.reserve(nnz);
+  int64_t above = 0;
   for (int64_t k = 0; k < nnz; ++k)
-    if (Ai[k] <= Aj[k]) upper.push_back({Ai[k], Aj[k], k});
+    if (Ai[k] <= Aj[k]) {
+      upper.push_back({Ai[k], Aj[k], k});
+      above += Ai[k] < Aj[k];
+    }
+  // Entries below the diagonal repeat those above it and are skipped.  With none
+  // above, they are a lower triangle, and skipping them would leave a diagonal matrix.
+  if (above == 0 && static_cast<int64_t>(upper.size()) < nnz) {
+    *err =
+        "sparsax: every off-diagonal entry is below the diagonal, and a symmetric "
+        "matrix is read from its upper triangle (Ai <= Aj); swap Ai and Aj";
+    return nullptr;
+  }
   std::sort(upper.begin(), upper.end(), [](const Trip& a, const Trip& b) {
     return a.j != b.j ? a.j < b.j : a.i < b.i;
   });
@@ -135,7 +146,6 @@ static std::shared_ptr<CholPattern> chol_create_pattern_locked(
   e->lnz = c->lnz;
   e->flops = c->fl;
 
-  g_chol_registry[pattern_hash(Ai, Aj, nnz, n)].push_back(e);
   return e;
 }
 
@@ -143,10 +153,9 @@ std::shared_ptr<CholPattern> chol_get_pattern(const int32_t* Ai,
                                                      const int32_t* Aj,
                                                      int64_t nnz, int64_t n,
                                                      std::string* err) {
-  return get_pattern(g_chol_reg_mtx, g_chol_registry, g_chol_generation, t_chol, Ai,
-                     Aj, nnz, n, [&] {
-                       return chol_create_pattern_locked(Ai, Aj, nnz, n, err);
-                     });
+  return g_chol_registry.get(t_chol, Ai, Aj, nnz, n, [&] {
+    return chol_create_pattern(Ai, Aj, nnz, n, err);
+  });
 }
 
 // log|A| from the LL' factor diagonal (final_ll guarantees is_ll). Doubles
@@ -179,26 +188,27 @@ double factor_logdet(const cholmod_factor* L) {
   return acc;
 }
 
+// What a cached factor may come to hold.  A simplicial one is counted twice, for the
+// LDL' copy its selected inverse builds.
+static size_t chol_factor_bytes(const cholmod_factor* L) {
+  if (L->is_super)
+    return L->xsize * sizeof(double) + L->ssize * sizeof(int32_t);
+  return 2 * L->nzmax * (sizeof(double) + sizeof(int32_t));
+}
+
 // Return a numeric factor for these COO values: a hit on the pattern's cache,
 // or a fresh factorization into a copy of the symbolic factor, done outside
 // any lock with this thread's workspace and then cached.
 CholNumPtr chol_get_factor(const std::shared_ptr<CholPattern>& pat,
                                   const double* Ax, int64_t nnz,
-                                  std::string* err) {
+                                  std::string* err, int64_t batch) {
   uint64_t h = fnv1a(Ax, nnz * sizeof(double), 14695981039346656037ULL);
   cholmod_factor* recycled = nullptr;
   // A numeric factor refactors in place (cholmod_factorize keeps its
   // supernodal/simplicial form), skipping the copy of the symbolic factor.
   CholNumPtr hit = find_or_claim_factor(*pat, Ax, nnz, h, [&] {
-    if (CholSlot* v = evictable_slot_locked(
-            pat->cache, pat->next,
-            g_chol_cache_cap.load(std::memory_order_relaxed))) {
-      recycled = v->num->L;
-      v->num->L = nullptr;
-      v->num.reset();
-      v->hash = 0;
-      v->Ax.clear();
-    }
+    recycled = recycle_evicted_locked<cholmod_factor>(
+        *pat, g_chol_cache_limit.for_batch(batch, pat->factor_bytes));
   });
   if (hit) return hit;
   InFlightClaim claim(pat->cache_mtx, pat->in_flight, h);
@@ -237,7 +247,8 @@ CholNumPtr chol_get_factor(const std::shared_ptr<CholPattern>& pat,
         "sparsax: matrix is not positive definite", err);
   }
   g_num_factorizations.fetch_add(1, std::memory_order_relaxed);
-  cache_factor(*pat, g_chol_cache_cap.load(std::memory_order_relaxed), h, Ax, nnz, num);
+  num->bytes = chol_factor_bytes(num->L);
+  cache_factor(*pat, g_chol_cache_limit, batch, h, Ax, nnz, num);
   return num;
 }
 
@@ -572,27 +583,20 @@ ffi::Error chol_selinv(const CholPattern* pat, CholNumeric* num,
   return ffi::Error::Success();
 }
 
-void chol_set_cache_size(size_t cap) {
-  g_chol_cache_cap = cap;
-  trim_numeric_caches(g_chol_reg_mtx, g_chol_registry, cap);
+void chol_set_cache_size(int64_t cap) {
+  g_chol_registry.trim_factors(g_chol_cache_limit.set(cap));
 }
 
+void chol_trim_patterns(size_t cap) { g_chol_registry.trim_patterns(cap); }
+
 // Drop the patterns and invalidate outstanding factor tokens.  The factors are
-// refcounted, so any in-flight call still holding one keeps it alive; threads notice
-// the generation bump and forget their last pattern.
+// refcounted, so any in-flight call still holding one keeps it alive.
 void chol_clear_cache() {
-  std::lock_guard<std::mutex> lk(g_chol_reg_mtx);
-  clear_patterns_locked(g_chol_registry);
-  g_chol_generation.fetch_add(1, std::memory_order_relaxed);
+  g_chol_registry.clear();
   g_chol_tokens.clear();
 }
 
-size_t chol_pattern_count() {
-  std::lock_guard<std::mutex> lk(g_chol_reg_mtx);
-  size_t count = 0;
-  for (auto& [h, chain] : g_chol_registry) count += chain.size();
-  return count;
-}
+size_t chol_pattern_count() { return g_chol_registry.size(); }
 
 int64_t chol_factorizations() {
   return g_num_factorizations.load(std::memory_order_relaxed);

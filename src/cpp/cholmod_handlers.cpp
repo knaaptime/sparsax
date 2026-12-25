@@ -88,7 +88,7 @@ static ffi::Error SolveBatchedF64Impl(ffi::Buffer<ffi::S32> Ai,
   int64_t bstride = n * nrhs;
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e);
+    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     if (!num->L) {
       fill_nan(xd + s * bstride, bstride);
@@ -156,7 +156,7 @@ static ffi::Error LogdetBatchedF64Impl(ffi::Buffer<ffi::S32> Ai,
   double* od = out->typed_data();
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e);
+    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     od[s] = num->logdet;
     return "";
@@ -217,7 +217,7 @@ static ffi::Error RcondBatchedF64Impl(ffi::Buffer<ffi::S32> Ai,
   double* od = out->typed_data();
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e);
+    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     od[s] = chol_rcond_of(*num);
     return "";
@@ -417,7 +417,7 @@ static ffi::Error FactorSolveBatchedF64Impl(
   const double* Axd = Ax.typed_data();
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e);
+    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     std::vector<const double*> bptr(K);
     std::vector<double*> xptr(K);
@@ -472,15 +472,6 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(CholmodFactorSolveBatchedF64,
 // one factor serves m+1 solves.
 // ---------------------------------------------------------------------------
 
-// Decode the slot keys of a token buffer (int64[2] per token, or a batch).
-static std::vector<uint64_t> decode_factor_keys(const int64_t* data,
-                                                int64_t count) {
-  std::vector<uint64_t> keys(count);
-  for (int64_t i = 0; i < count; ++i)
-    keys[i] = static_cast<uint64_t>(data[i * 2]);
-  return keys;
-}
-
 static ffi::Error FactorF64Impl(ffi::Buffer<ffi::S32> Ai,
                                 ffi::Buffer<ffi::S32> Aj,
                                 ffi::Buffer<ffi::F64> Ax,
@@ -496,7 +487,7 @@ static ffi::Error FactorF64Impl(ffi::Buffer<ffi::S32> Ai,
   if (!pat) return ffi::Error::InvalidArgument(err);
   CholNumPtr num = chol_get_factor(pat, Ax.typed_data(), nnz, &err);
   if (!num) return ffi::Error::Internal(err);
-  g_chol_tokens.issue({pat, num}, token->typed_data());
+  g_chol_tokens.issue({pat, num}, g_chol_tokens.reserve(1), 0, token->typed_data());
   return ffi::Error::Success();
 }
 
@@ -519,11 +510,12 @@ static ffi::Error FactorBatchedF64Impl(ffi::Buffer<ffi::S32> Ai,
   if (!pat) return ffi::Error::InvalidArgument(err);
   const double* Axd = Ax.typed_data();
   int64_t* td = token->typed_data();
+  const TokenKeys keys = g_chol_tokens.reserve(batch);
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e);
+    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
-    g_chol_tokens.issue({pat, num}, td + s * 2);
+    g_chol_tokens.issue({pat, num}, keys, s, td + s * 2);
     return "";
   });
   if (!err.empty()) return ffi::Error::Internal(err);
@@ -552,10 +544,8 @@ static ffi::Error SolveFactorF64Impl(ffi::Buffer<ffi::S64> token,
   if (mode < 0 || mode > 8)
     return ffi::Error::InvalidArgument("sparsax: invalid solve mode");
 
-  std::string err = check_token_issuer(token.typed_data(), 1, kTokenCholmod);
-  if (!err.empty()) return ffi::Error::InvalidArgument(err);
-  auto held = g_chol_tokens.resolve(decode_factor_keys(token.typed_data(), 1)[0],
-                                 &err);
+  std::string err;
+  auto held = g_chol_tokens.resolve(token.typed_data(), &err);
   if (!held) return ffi::Error::InvalidArgument(err);
   if (!held->num) {
     fill_nan(x->typed_data(), n * nrhs);
@@ -574,13 +564,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(CholmodSolveFactorF64, SolveFactorF64Impl,
                                   .Ret<ffi::Buffer<ffi::F64>>()   // x
                                   .Attr<int64_t>("mode"));
 
-// Batched solve_factor: the leading axis is the batch. Two vmap shapes are
-// supported:
-//   (a) vmap over b against ONE factor: token is unbatched int64[2], b is
-//       (B, n[, nrhs]) — the key Krylov-recurrence case (m+1 solves, one
-//       factor).
-//   (b) vmap over (token, b) — one factor per batch element: token is
-//       (B, 2), b is (B, n[, nrhs]).
+// Batched solve_factor, a token per element: token is (B, 2), b is (B, n[, nrhs]).
+// (One token and many b is a single multi-column solve.)
 static ffi::Error SolveFactorBatchedF64Impl(ffi::Buffer<ffi::S64> token,
                                             ffi::Buffer<ffi::F64> b,
                                             ffi::ResultBuffer<ffi::F64> x,
@@ -593,22 +578,17 @@ static ffi::Error SolveFactorBatchedF64Impl(ffi::Buffer<ffi::S64> token,
   int64_t n = bdims[1];
   int64_t nrhs = bdims.size() == 3 ? bdims[2] : 1;
   auto tdims = token.dimensions();
-  bool token_batched = (tdims.size() == 2 && tdims[0] == batch && tdims[1] == 2);
-  bool token_scalar = (tdims.size() == 1 && tdims[0] == 2);
-  if (!token_batched && !token_scalar)
+  if (tdims.size() != 2 || tdims[0] != batch || tdims[1] != 2)
     return ffi::Error::InvalidArgument(
-        "sparsax: token must be int64[2] or (batch, 2) matching b");
+        "sparsax: token must be (batch, 2) matching b");
   if (mode < 0 || mode > 8)
     return ffi::Error::InvalidArgument("sparsax: invalid solve mode");
 
-  std::string err =
-      check_token_issuer(token.typed_data(), token_scalar ? 1 : batch, kTokenCholmod);
-  if (!err.empty()) return ffi::Error::InvalidArgument(err);
-  std::vector<uint64_t> keys =
-      decode_factor_keys(token.typed_data(), token_scalar ? 1 : batch);
-  std::vector<std::shared_ptr<CholHeldFactor>> held(keys.size());
-  for (size_t i = 0; i < keys.size(); ++i) {
-    held[i] = g_chol_tokens.resolve(keys[i], &err);
+  // Tokens resolve here, so that a bad one is an argument error before any work.
+  std::string err;
+  std::vector<std::shared_ptr<CholHeldFactor>> held(batch);
+  for (size_t i = 0; i < held.size(); ++i) {
+    held[i] = g_chol_tokens.resolve(token.typed_data() + i * 2, &err);
     if (!held[i]) return ffi::Error::InvalidArgument(err);
     if (held[i]->num) {
       err = check_token_rows(held[i]->pat->n, n);
@@ -620,7 +600,7 @@ static ffi::Error SolveFactorBatchedF64Impl(ffi::Buffer<ffi::S64> token,
   double* xd = x->typed_data();
   int64_t bstride = n * nrhs;
   err = for_each_batch_element(batch, n, [&](int64_t s) -> std::string {
-    const CholHeldFactor& h = *held[token_scalar ? 0 : s];
+    const CholHeldFactor& h = *held[s];
     if (!h.num) {
       fill_nan(xd + s * bstride, bstride);
       return "";
@@ -635,7 +615,7 @@ static ffi::Error SolveFactorBatchedF64Impl(ffi::Buffer<ffi::S64> token,
 XLA_FFI_DEFINE_HANDLER_SYMBOL(CholmodSolveFactorBatchedF64,
                               SolveFactorBatchedF64Impl,
                               ffi::Ffi::Bind()
-                                  .Arg<ffi::Buffer<ffi::S64>>()   // token [2] or [B,2]
+                                  .Arg<ffi::Buffer<ffi::S64>>()   // token [B,2]
                                   .Arg<ffi::Buffer<ffi::F64>>()   // b [B,...]
                                   .Ret<ffi::Buffer<ffi::F64>>()   // x [B,...]
                                   .Attr<int64_t>("mode"));
@@ -645,10 +625,8 @@ static ffi::Error LogdetFactorF64Impl(ffi::Buffer<ffi::S64> token,
   if (static_cast<int64_t>(token.element_count()) != 2)
     return ffi::Error::InvalidArgument("sparsax: factor token must be int64[2]");
 
-  std::string err = check_token_issuer(token.typed_data(), 1, kTokenCholmod);
-  if (!err.empty()) return ffi::Error::InvalidArgument(err);
-  auto held = g_chol_tokens.resolve(decode_factor_keys(token.typed_data(), 1)[0],
-                                 &err);
+  std::string err;
+  auto held = g_chol_tokens.resolve(token.typed_data(), &err);
   if (!held) return ffi::Error::InvalidArgument(err);
   out->typed_data()[0] = held->num ? held->num->logdet
                                    : std::numeric_limits<double>::quiet_NaN();
@@ -669,13 +647,10 @@ static ffi::Error LogdetFactorBatchedF64Impl(
     return ffi::Error::InvalidArgument(
         "sparsax: batched token must be (batch, 2)");
   int64_t batch = tdims[0];
-  std::string err = check_token_issuer(token.typed_data(), batch, kTokenCholmod);
-  if (!err.empty()) return ffi::Error::InvalidArgument(err);
-  std::vector<uint64_t> keys = decode_factor_keys(token.typed_data(), batch);
-
+  std::string err;
   double* od = out->typed_data();
   for (int64_t s = 0; s < batch; ++s) {
-    auto held = g_chol_tokens.resolve(keys[s], &err);
+    auto held = g_chol_tokens.resolve(token.typed_data() + s * 2, &err);
     if (!held) return ffi::Error::InvalidArgument(err);
     od[s] = held->num ? held->num->logdet
                       : std::numeric_limits<double>::quiet_NaN();
@@ -733,7 +708,7 @@ static ffi::Error SelinvBatchedF64Impl(ffi::Buffer<ffi::S32> Ai,
   double* zd = z->typed_data();
   err = for_each_batch_element(batch, nnz + n, [&](int64_t s) -> std::string {
     std::string e;
-    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e);
+    CholNumPtr num = chol_get_factor(pat, Axd + s * nnz, nnz, &e, batch);
     if (!num) return e;
     if (!num->L) {
       fill_nan(zd + s * nnz, nnz);

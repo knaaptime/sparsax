@@ -11,30 +11,33 @@
 //
 // Same design as CHOLMOD — per-thread klu_common workspaces, a shared
 // per-pattern symbolic analysis (klu_analyze reused across value changes) — plus a small
-// content-addressed LRU of *numeric* factors per pattern. The LRU is what makes
+// content-addressed cache of *numeric* factors per pattern. The cache is what makes
 // factor-reuse survive jax.vmap: a vmapped shift-invert Krylov basis issues the
 // same B distinct value-vectors (one per chain) across several sequential solve
 // calls at the same rho; a single-slot value cache would thrash (each batched
 // call cycles all B chains through the one slot, so every solve refactors), but
-// an LRU of capacity >= B keeps every chain's factor live, so the m+1 basis
+// a cache of capacity >= B keeps every chain's factor live, so the m+1 basis
 // solves cost one klu_factor per chain and m cheap klu_solves — matching numpy's
 // factorisation reuse while running the whole batch in one native FFI call.
 // ===========================================================================
 
 // Numeric factors retained per pattern in the shared cache (klu_get_factor).
-// Small: within one chain a sweep touches only a couple of distinct ρ.
 // Tunable from Python via set_lu_cache_size; atomic because concurrent solves
 // read it.
-static std::atomic<size_t> g_lu_cache_cap{32};
+static CacheLimit g_klu_cache_limit;
 
 // A numeric factor with refcounted lifetime: the shared cache and any thread
 // currently solving with it both hold a shared_ptr, so evicting it from the
 // cache never frees a factor a concurrent solve is still using.
 struct KluNumericHolder {
   klu_numeric* num = nullptr;
+  size_t bytes = 0;
+  klu_numeric** heir = nullptr;  // takes num on destruction (recycle_evicted_locked)
   bool factored() const { return num != nullptr; }
   ~KluNumericHolder() {
-    if (num) {
+    if (heir) {
+      *heir = num;
+    } else if (num) {
       klu_common c;
       klu_defaults(&c);
       klu_free_numeric(&num, &c);
@@ -68,6 +71,8 @@ struct KluPattern {
   std::vector<KluNumericSlot> cache;
   FactorsInFlight in_flight;
   size_t next = 0;                  // round-robin eviction cursor
+  size_t factor_bytes = 0;          // the last factor cached
+  std::atomic<uint64_t> last_used{0};  // see PatternRegistry
   ~KluPattern() {
     if (symbolic) {
       klu_common c;
@@ -77,26 +82,22 @@ struct KluPattern {
   }
 };
 
-static std::mutex g_klu_reg_mtx;  // guards the shared pattern registry only
 static PatternRegistry<KluPattern> g_klu_registry;
-static std::atomic<uint64_t> g_klu_generation{1};  // bumped by clear_cache
 // Total numeric (re)factorizations, for tests/introspection (atomic: threaded).
 static std::atomic<int64_t> g_klu_num_factorizations{0};
 
 // ---------------------------------------------------------------------------
 // KLU factor tokens (lu_factor / lu_solve_factor): the non-symmetric analogue
 // of the CHOLMOD factor/solve_factor primitives. A lu_factor(A) call computes
-// (or fetches from the per-pattern LRU) a klu_numeric for Ax and returns an
+// (or fetches from the per-pattern cache) a klu_numeric for Ax and returns an
 // opaque int64[2] token; lu_solve_factor consumes it for an unbounded sequence
 // of solves (A x = b or A^T x = b) without re-hashing Ax or refactoring. This
 // expresses the recurrence V_{j+1} = A^{-1}(G V_j) that lu_solve cannot.
 //
 // The token holds a *strong* shared_ptr<KluNumericHolder> (KluNumPtr) in a
-// side table, so the factor cannot be evicted by the per-pattern LRU while a
-// token references it — the KLU LRU eviction simply drops its shared_ptr, but
-// the side table's copy keeps the factor alive until the token is discarded by
-// XLA. This differs from the CHOLMOD path (which copies the factor) because
-// KLU numeric factors are already refcounted shared objects.
+// side table, so eviction from the per-pattern cache, which only drops the
+// cache's own shared_ptr, leaves the factor alive until the table releases the
+// token (see TokenTable).
 // ---------------------------------------------------------------------------
 
 using KluHeldFactor = HeldFactor<KluPattern, KluNumericHolder>;
@@ -112,8 +113,8 @@ static TokenTable<KluHeldFactor> g_klu_tokens(kTokenKlu, "sparsax(klu)");
 // them came from two threads solving into one shared workspace at once.)
 
 // Build full (non-symmetric) CSC — every entry, sorted by (col, row), duplicates
-// merged — and run klu_analyze. Caller holds g_klu_reg_mtx.
-static std::shared_ptr<KluPattern> klu_create_pattern_locked(
+// merged — and run klu_analyze.
+static std::shared_ptr<KluPattern> klu_create_pattern(
     const int32_t* Ai, const int32_t* Aj, int64_t nnz, int64_t n,
     std::string* err) {
   auto e = std::make_shared<KluPattern>();
@@ -134,7 +135,6 @@ static std::shared_ptr<KluPattern> klu_create_pattern_locked(
     return nullptr;
   }
 
-  g_klu_registry[pattern_hash(Ai, Aj, nnz, n)].push_back(e);
   return e;
 }
 
@@ -147,7 +147,7 @@ struct KluThreadLocal {
   klu_common common;
   bool ready = false;
   std::vector<double> csc, work, xwork;
-  std::shared_ptr<KluPattern> last_pat;  // see get_pattern
+  std::shared_ptr<KluPattern> last_pat;  // see PatternRegistry
   uint64_t last_gen = 0;
   klu_common* get() {
     if (!ready) {
@@ -163,10 +163,9 @@ static std::shared_ptr<KluPattern> klu_get_pattern(const int32_t* Ai,
                                                    const int32_t* Aj,
                                                    int64_t nnz, int64_t n,
                                                    std::string* err) {
-  return get_pattern(g_klu_reg_mtx, g_klu_registry, g_klu_generation, t_klu, Ai, Aj,
-                     nnz, n, [&] {
-                       return klu_create_pattern_locked(Ai, Aj, nnz, n, err);
-                     });
+  return g_klu_registry.get(t_klu, Ai, Aj, nnz, n, [&] {
+    return klu_create_pattern(Ai, Aj, nnz, n, err);
+  });
 }
 
 // Return a refcounted numeric factor for these COO values: hit the pattern's
@@ -178,20 +177,21 @@ static std::shared_ptr<KluPattern> klu_get_pattern(const int32_t* Ai,
 // stability region the growth stays near 1.
 constexpr double kKluMinRgrowth = 1e-8;
 
+static size_t klu_factor_bytes(const klu_numeric* num) {
+  size_t units = 0;
+  for (int32_t block = 0; block < num->nblocks; ++block) units += num->LUsize[block];
+  return units * sizeof(double) + num->worksize +
+         static_cast<size_t>(num->nzoff) * (sizeof(double) + sizeof(int32_t));
+}
+
 static KluNumPtr klu_get_factor(const std::shared_ptr<KluPattern>& pat,
                                 const double* Ax, int64_t nnz,
-                                std::string* err) {
+                                std::string* err, int64_t batch) {
   uint64_t h = fnv1a(Ax, nnz * sizeof(double), 14695981039346656037ULL);
   klu_numeric* recycled = nullptr;
   KluNumPtr hit = find_or_claim_factor(*pat, Ax, nnz, h, [&] {
-    if (KluNumericSlot* v =
-            evictable_slot_locked(pat->cache, pat->next, g_lu_cache_cap)) {
-      recycled = v->num->num;
-      v->num->num = nullptr;
-      v->num.reset();
-      v->hash = 0;
-      v->Ax.clear();
-    }
+    recycled = recycle_evicted_locked<klu_numeric>(
+        *pat, g_klu_cache_limit.for_batch(batch, pat->factor_bytes));
   });
   if (hit) return hit;
   InFlightClaim claim(pat->cache_mtx, pat->in_flight, h);
@@ -242,7 +242,8 @@ static KluNumPtr klu_get_factor(const std::shared_ptr<KluPattern>& pat,
   g_klu_num_factorizations.fetch_add(1, std::memory_order_relaxed);
   auto holder = std::make_shared<KluNumericHolder>();
   holder->num = raw;
-  cache_factor(*pat, g_lu_cache_cap, h, Ax, nnz, holder);
+  holder->bytes = klu_factor_bytes(raw);
+  cache_factor(*pat, g_klu_cache_limit, batch, h, Ax, nnz, holder);
   return holder;
 }
 
@@ -376,7 +377,6 @@ struct KluBackend {
   using Holder = KluNumericHolder;
   using Held = KluHeldFactor;
   static constexpr const char* kName = "sparsax(klu)";
-  static constexpr TokenIssuer kIssuer = kTokenKlu;
   static TokenTable<Held>& tokens() { return g_klu_tokens; }
   static std::shared_ptr<Pattern> pattern(const int32_t* Ai, const int32_t* Aj,
                                           const double*, int64_t nnz, int64_t n,
@@ -385,8 +385,8 @@ struct KluBackend {
   }
   static std::shared_ptr<Holder> factor(const std::shared_ptr<Pattern>& pat,
                                         const double* Ax, int64_t nnz,
-                                        std::string* err) {
-    return klu_get_factor(pat, Ax, nnz, err);
+                                        std::string* err, int64_t batch = 1) {
+    return klu_get_factor(pat, Ax, nnz, err, batch);
   }
   static ffi::Error solve(const Pattern& pat, Holder& num, bool trans,
                           const double* b, int64_t n, int64_t nrhs, double* x) {
@@ -451,26 +451,20 @@ LuWork klu_pattern_work(const int32_t* Ai, const int32_t* Aj, int64_t nnz, int64
   return work;
 }
 
-void klu_set_cache_size(size_t cap) {
-  g_lu_cache_cap = cap;
-  trim_numeric_caches(g_klu_reg_mtx, g_klu_registry, cap);
+void klu_set_cache_size(int64_t cap) {
+  g_klu_registry.trim_factors(g_klu_cache_limit.set(cap));
 }
+
+void klu_trim_patterns(size_t cap) { g_klu_registry.trim_patterns(cap); }
 
 // Each pattern owns its numeric cache, so its factors are freed once no in-flight
 // solve still holds them.  Outstanding tokens go too.
 void klu_clear_cache() {
-  std::lock_guard<std::mutex> lk(g_klu_reg_mtx);
-  clear_patterns_locked(g_klu_registry);
-  g_klu_generation.fetch_add(1, std::memory_order_relaxed);
+  g_klu_registry.clear();
   g_klu_tokens.clear();
 }
 
-size_t klu_pattern_count() {
-  std::lock_guard<std::mutex> lk(g_klu_reg_mtx);
-  size_t count = 0;
-  for (auto& [h, chain] : g_klu_registry) count += chain.size();
-  return count;
-}
+size_t klu_pattern_count() { return g_klu_registry.size(); }
 
 int64_t klu_factorizations() {
   return g_klu_num_factorizations.load(std::memory_order_relaxed);

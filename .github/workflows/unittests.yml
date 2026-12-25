@@ -26,6 +26,7 @@ jobs:
           - ci/312.yml
           - ci/313.yml
           - ci/314.yml
+          - ci/315.yml
         include:
           - environment-file: ci/313.yml
             os: macos-latest

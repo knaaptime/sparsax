@@ -32,6 +32,7 @@
   X("sparsax_rcond_f64", CholmodRcondF64) \
   X("sparsax_selinv_batched_f64", CholmodSelinvBatchedF64) \
   X("sparsax_selinv_f64", CholmodSelinvF64) \
+  X("sparsax_shared_pattern_s32", SparsaxSharedPatternS32) \
   X("sparsax_solve_batched_f64", CholmodSolveBatchedF64) \
   X("sparsax_solve_f64", CholmodSolveF64) \
   X("sparsax_solve_factor_batched_f64", CholmodSolveFactorBatchedF64) \
@@ -79,6 +80,7 @@ extern "C" XLA_FFI_Error* CholmodRcondBatchedF64(XLA_FFI_CallFrame* call_frame);
 extern "C" XLA_FFI_Error* CholmodRcondF64(XLA_FFI_CallFrame* call_frame);
 extern "C" XLA_FFI_Error* CholmodSelinvBatchedF64(XLA_FFI_CallFrame* call_frame);
 extern "C" XLA_FFI_Error* CholmodSelinvF64(XLA_FFI_CallFrame* call_frame);
+extern "C" XLA_FFI_Error* SparsaxSharedPatternS32(XLA_FFI_CallFrame* call_frame);
 extern "C" XLA_FFI_Error* CholmodSolveBatchedF64(XLA_FFI_CallFrame* call_frame);
 extern "C" XLA_FFI_Error* CholmodSolveF64(XLA_FFI_CallFrame* call_frame);
 extern "C" XLA_FFI_Error* CholmodSolveFactorBatchedF64(XLA_FFI_CallFrame* call_frame);
