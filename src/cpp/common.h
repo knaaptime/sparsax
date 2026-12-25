@@ -260,58 +260,133 @@ inline bool pattern_matches(const Pattern& e, const int32_t* Ai, const int32_t* 
          std::memcmp(e.Aj.data(), Aj, nnz * sizeof(int32_t)) == 0;
 }
 
+// How many patterns each backend keeps (set_pattern_cache_size).
+inline constexpr size_t kDefaultPatternCacheSize = 32;
+inline std::atomic<size_t> g_pattern_cap{kDefaultPatternCacheSize};
+
+// One backend's patterns, shared by every thread.  A program that keeps meeting new
+// patterns would otherwise keep every one, each with up to a cache full of factors, so
+// past g_pattern_cap the least recently used goes.  Coming back to it costs another
+// analysis, about the price of a factorization.  Calls under way and tokens hold
+// their own references, so dropping a pattern never invalidates one.
 template <class Pattern>
-using PatternRegistry =
-    std::unordered_map<uint64_t, std::vector<std::shared_ptr<Pattern>>>;
-
-// The shared pattern for this COO structure, found or created (`create` runs under
-// the registry's lock and adds it).  Every call comes through here, and hashing and
-// comparing a large pattern take a while, so they run outside the lock.  A solver
-// loop asks for one pattern over and over, so each thread keeps the last it used;
-// `generation` is bumped by clear_cache, which makes threads forget theirs.
-template <class Pattern, class ThreadLocal, class Create>
-inline std::shared_ptr<Pattern> get_pattern(std::mutex& registry_mtx,
-                                            PatternRegistry<Pattern>& registry,
-                                            const std::atomic<uint64_t>& generation,
-                                            ThreadLocal& tl, const int32_t* Ai,
-                                            const int32_t* Aj, int64_t nnz, int64_t n,
-                                            Create create) {
-  const uint64_t gen = generation.load(std::memory_order_relaxed);
-  if (tl.last_pat && tl.last_gen == gen &&
-      pattern_matches(*tl.last_pat, Ai, Aj, nnz, n))
-    return tl.last_pat;
-
-  const uint64_t h = pattern_hash(Ai, Aj, nnz, n);
-  std::vector<std::shared_ptr<Pattern>> candidates;
-  {
-    std::lock_guard<std::mutex> lk(registry_mtx);
-    auto it = registry.find(h);
-    if (it != registry.end()) candidates = it->second;
-  }
-  std::shared_ptr<Pattern> found;
-  for (auto& e : candidates)
-    if (pattern_matches(*e, Ai, Aj, nnz, n)) {
-      found = e;
-      break;
+class PatternRegistry {
+ public:
+  // The shared pattern for this COO structure, found or created.  Every call comes
+  // through here, and hashing and comparing a large pattern take a while, so they run
+  // outside the lock.  A solver loop asks for one pattern over and over, so each
+  // thread keeps the last it used; a new `generation` makes threads forget theirs.
+  template <class ThreadLocal, class Create>
+  std::shared_ptr<Pattern> get(ThreadLocal& tl, const int32_t* Ai, const int32_t* Aj,
+                               int64_t nnz, int64_t n, Create create) {
+    const uint64_t gen = generation_.load(std::memory_order_relaxed);
+    if (tl.last_pat && tl.last_gen == gen &&
+        pattern_matches(*tl.last_pat, Ai, Aj, nnz, n)) {
+      const uint64_t now = clock_.load(std::memory_order_relaxed);
+      auto& last_used = tl.last_pat->last_used;
+      if (last_used.load(std::memory_order_relaxed) != now)
+        last_used.store(now, std::memory_order_relaxed);
+      return tl.last_pat;
     }
-  if (!found) {
-    std::lock_guard<std::mutex> lk(registry_mtx);
-    // Another thread may have created it since the lock was last free.
-    auto it = registry.find(h);
-    if (it != registry.end())
-      for (auto& e : it->second)
-        if (pattern_matches(*e, Ai, Aj, nnz, n)) {
-          found = e;
-          break;
-        }
-    if (!found) found = create();
+
+    // Patterns are ranked by the clock when last used.  It moves only when a thread
+    // changes pattern, so threads that share one do not contend to mark it.
+    const uint64_t now = clock_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t h = pattern_hash(Ai, Aj, nnz, n);
+    const auto find = [&](const std::vector<std::shared_ptr<Pattern>>& candidates) {
+      for (auto& e : candidates)
+        if (pattern_matches(*e, Ai, Aj, nnz, n)) return e;
+      return std::shared_ptr<Pattern>();
+    };
+    std::vector<std::shared_ptr<Pattern>> candidates;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      auto it = patterns_.find(h);
+      if (it != patterns_.end()) candidates = it->second;
+    }
+    std::shared_ptr<Pattern> found = find(candidates);
+    if (!found) {
+      std::lock_guard<std::mutex> lk(mtx_);
+      // Another thread may have created it since the lock was last free.
+      auto it = patterns_.find(h);
+      if (it != patterns_.end()) found = find(it->second);
+      if (!found && (found = create())) {
+        evict_locked(g_pattern_cap.load(std::memory_order_relaxed) - 1);
+        found->last_used.store(now, std::memory_order_relaxed);
+        patterns_[h].push_back(found);
+      }
+    }
+    if (found) {
+      found->last_used.store(now, std::memory_order_relaxed);
+      tl.last_pat = found;
+      tl.last_gen = gen;
+    }
+    return found;
   }
-  if (found) {
-    tl.last_pat = found;
-    tl.last_gen = gen;
+
+  void trim_patterns(size_t cap) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    evict_locked(cap);
   }
-  return found;
-}
+
+  // Lower the value caches' cap at once: the cap is a bound on memory.
+  void trim_factors(size_t cap) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (auto& [h, chain] : patterns_)
+      for (auto& p : chain) {
+        std::lock_guard<std::mutex> ck(p->cache_mtx);
+        if (p->cache.size() > cap) p->cache.resize(cap);
+        if (p->next >= p->cache.size()) p->next = 0;
+      }
+  }
+
+  void clear() { trim_patterns(0); }
+
+  size_t size() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return size_locked();
+  }
+
+ private:
+  size_t size_locked() const {
+    size_t count = 0;
+    for (auto& [h, chain] : patterns_) count += chain.size();
+    return count;
+  }
+
+  // Keep the `cap` most recently used patterns.  A thread's last_pat, or a token, can
+  // hold a dropped pattern a while longer, so empty its cache rather than leave it
+  // pinning factors.
+  void evict_locked(size_t cap) {
+    size_t count = size_locked();
+    if (count <= cap) return;
+    for (; count > cap; --count) {
+      auto oldest = patterns_.begin();
+      size_t at = 0;
+      for (auto it = patterns_.begin(); it != patterns_.end(); ++it)
+        for (size_t i = 0; i < it->second.size(); ++i)
+          if (it->second[i]->last_used.load(std::memory_order_relaxed) <
+              oldest->second[at]->last_used.load(std::memory_order_relaxed)) {
+            oldest = it;
+            at = i;
+          }
+      Pattern& p = *oldest->second[at];
+      {
+        std::lock_guard<std::mutex> ck(p.cache_mtx);
+        p.cache.clear();
+        p.next = 0;
+      }
+      oldest->second.erase(oldest->second.begin() + static_cast<int64_t>(at));
+      if (oldest->second.empty()) patterns_.erase(oldest);
+    }
+    generation_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  std::mutex mtx_;  // guards patterns_ only
+  std::unordered_map<uint64_t, std::vector<std::shared_ptr<Pattern>>> patterns_;
+  std::atomic<uint64_t> generation_{1};
+  std::atomic<uint64_t> clock_{1};
+};
 
 // Factorizations under way on a pattern, by the hash of their values.  Threads
 // asking for values already being factored (chains started at one point, a batch
@@ -430,34 +505,6 @@ inline void cache_factor(Pattern& pat, const CacheLimit& limit, int64_t batch,
   }
 }
 
-// Lower a value cache's cap at once: the cap is a bound on memory.  Tokens hold their
-// own references, so this never invalidates one.
-template <class Pattern>
-inline void trim_numeric_caches(std::mutex& registry_mtx,
-                                PatternRegistry<Pattern>& registry, size_t cap) {
-  std::lock_guard<std::mutex> lk(registry_mtx);
-  for (auto& [h, chain] : registry)
-    for (auto& p : chain) {
-      std::lock_guard<std::mutex> ck(p->cache_mtx);
-      if (p->cache.size() > cap) p->cache.resize(cap);
-      if (p->next >= p->cache.size()) p->next = 0;
-    }
-}
-
-// Drop a registry's patterns.  A thread's last_pat can outlive this until that
-// thread's next call, so empty the numeric caches here rather than leave them
-// pinning factors.  Caller holds the registry's lock.
-template <class Pattern>
-inline void clear_patterns_locked(PatternRegistry<Pattern>& registry) {
-  for (auto& [h, chain] : registry)
-    for (auto& p : chain) {
-      std::lock_guard<std::mutex> ck(p->cache_mtx);
-      p->cache.clear();
-      p->next = 0;
-    }
-  registry.clear();
-}
-
 // Recycling evicted factors.  Once a pattern's cache is full, every new set of
 // values evicts a slot.  If nothing but the slot holds that slot's factor (no
 // in-flight solve, no token -- both take their own reference), its numeric
@@ -537,22 +584,16 @@ inline const char* token_issuer_name(int64_t issuer) {
   }
 }
 
-// Check `count` int64[2] tokens against the backend consuming them.  Returns ""
-// or an error message.
-inline std::string check_token_issuer(const int64_t* tokens, int64_t count,
-                                      TokenIssuer expected) {
-  for (int64_t i = 0; i < count; ++i) {
-    const int64_t issuer = tokens[i * 2 + 1];
-    if (issuer == expected) continue;
-    const char* from = token_issuer_name(issuer);
-    if (!from)
-      return "sparsax: invalid factor token (not produced by factor, lu_factor "
-             "or umf_factor)";
-    return std::string("sparsax: this token came from ") + from +
-           " but was passed to a function for " + token_issuer_name(expected) +
-           "; tokens are not interchangeable between backends";
-  }
-  return "";
+// "", or what is wrong with a token from `issuer` in the hands of `expected`.
+inline std::string check_token_issuer(int64_t issuer, TokenIssuer expected) {
+  if (issuer == expected) return "";
+  const char* from = token_issuer_name(issuer);
+  if (!from)
+    return "sparsax: invalid factor token (not produced by factor, lu_factor "
+           "or umf_factor)";
+  return std::string("sparsax: this token came from ") + from +
+         " but was passed to a function for " + token_issuer_name(expected) +
+         "; tokens are not interchangeable between backends";
 }
 
 // A token solve takes n from b, and only the held factor knows its real size:
@@ -600,27 +641,32 @@ class TokenTable {
 
   // Write token s of the call that reserved `keys`.
   void issue(const Held& held, const TokenKeys& keys, int64_t s, int64_t* token) {
+    std::lock_guard<std::mutex> lk(mtx_);
     token[1] = issuer_;
     if (!held.num->factored()) {
       token[0] = kFailedTokenKey;
       return;
     }
     const uint64_t key = keys.first + static_cast<uint64_t>(s);
-    std::lock_guard<std::mutex> lk(mtx_);
     slots_.emplace(key, Slot{held, keys.first + keys.count});
     token[0] = static_cast<int64_t>(key);
   }
 
+  // What the int64[2] at `token` holds.  It is read, as it was written, under the
+  // lock: JAX orders the two calls, but where the thread sanitizer cannot see it.
   // Sets err and returns nullptr on a stale or invalid token.  A failed token
   // resolves to an empty held factor, which its consumers answer with NaN.
-  std::shared_ptr<Held> resolve(uint64_t key, std::string* err) {
+  std::shared_ptr<Held> resolve(const int64_t* token, std::string* err) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    *err = check_token_issuer(token[1], issuer_);
+    if (!err->empty()) return nullptr;
+    const uint64_t key = static_cast<uint64_t>(token[0]);
     if (key == 0) {
       *err = who_ + ": invalid factor token (empty)";
       return nullptr;
     }
     if (key == static_cast<uint64_t>(kFailedTokenKey))
       return std::make_shared<Held>();
-    std::lock_guard<std::mutex> lk(mtx_);
     auto it = slots_.find(key);
     if (it == slots_.end()) {
       *err = who_ + ": stale factor token" + kStaleTokenHint;

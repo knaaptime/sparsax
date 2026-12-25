@@ -45,9 +45,8 @@ than `scipy.sparse.linalg.splu`, while running entirely inside `jax.jit`.
   different patterns raise an error.
 - **Autodiff**: `solve`, `lu_solve` and `umf_solve` are differentiable in `Ax` and `b`, to any
   order, and `logdet` in `Ax`, once, via the selected inverse. `lu_logdet` and `umf_logdet` are
-  not differentiable. Together
-  `solve`/`logdet` give the gradient of a
-  Gaussian log-density, so a precision matrix's values can be fit by HMC/NUTS, VI, or
+  not differentiable, but `logdet` of `A'A` [gives their gradient](#the-gradient-of-an-lu-log-determinant).
+  Together `solve`/`logdet` give the gradient of a Gaussian log-density, so a precision matrix's values can be fit by HMC/NUTS, VI, or
   empirical-Bayes optimization.
 - **Factor-once primitives** — `factor_solve` / `sample_gaussian` (CHOLMOD), `lu_factor` /
   `lu_solve_factor` (KLU), and `umf_factor` / `umf_solve_factor` (UMFPACK) factorize once and
@@ -91,7 +90,8 @@ import sparsax
 jax.config.update("jax_enable_x64", True)   # required: CHOLMOD is float64
 
 # SPD matrix in COO form. Entries with Ai <= Aj are used (upper triangle);
-# pass the full symmetric matrix or just its upper triangle.
+# pass the full symmetric matrix or just its upper triangle. A lower triangle
+# on its own raises an error.
 Ai = np.array([0, 0, 1, 1, 1, 2, 2], dtype=np.int32)
 Aj = np.array([0, 1, 0, 1, 2, 1, 2], dtype=np.int32)
 Ax = jnp.array([4.0, 1.0, 1.0, 5.0, 2.0, 2.0, 6.0])
@@ -136,9 +136,9 @@ def step(Ax, b):
 
 KLU shares the same caching story as CHOLMOD: the sparsity pattern's fill-reducing analysis is
 computed once and cached, and under `jax.vmap` the whole batch is solved in a single native FFI
-call. `lu_solve` is differentiable in `Ax` and `b` (transpose solve); `lu_logdet` is not differentiable
-(the non-symmetric logdet gradient is the full selected inverse, which KLU does not expose —
-use `logdet` for symmetric `A` when a gradient is needed).
+call. `lu_solve` is differentiable in `Ax` and `b` (transpose solve); `lu_logdet` is not differentiable:
+its gradient is a selected inverse, which KLU does not expose. When you need it, use
+[`logdet` of `A'A`](#the-gradient-of-an-lu-log-determinant).
 
 ## Two LU backends: KLU vs UMFPACK
 
@@ -233,7 +233,8 @@ factor's size; anything else raises an error.
 Each pattern keeps its last 32 numeric factors, or a whole `vmap` batch if that is larger and its
 factors take no more than 1 GiB together, so that a vmapped log-density and its gradient factor
 once per chain. `set_num_cache_size`, `set_lu_cache_size` and `set_umf_cache_size` fix the number
-instead. Once the cache is full, a factorization at new values reuses the storage of the
+instead. Each backend keeps its 32 most recently used patterns (`set_pattern_cache_size`); one that
+returns after being dropped is analyzed again. Once the value cache is full, a factorization at new values reuses the storage of the
 factor it evicts, provided no token or in-flight solve still holds it: CHOLMOD refactors it in
 place, and KLU runs `klu_refactor` on its pivot sequence (1.2–1.8× cheaper than `klu_factor`),
 falling back to a full factorization if the reciprocal pivot growth collapses. UMFPACK's symbolic
@@ -319,6 +320,31 @@ cached factor (a transpose solve for the LU backends), so derivatives of **any o
 forward and reverse mode, including exact Hessians and Hessian-vector products for Newton and
 trust-region methods. `logdet`'s rule is first-order only, and neither `lu_logdet` nor
 `umf_logdet` is differentiable.
+
+### The gradient of an LU log-determinant
+
+For a non-symmetric `A`, `log|det A| = ½ log det(A'A)`, and `A'A` is symmetric positive definite,
+so `logdet` can differentiate it. Its entries are products of pairs of entries of `A` in one row,
+and `logdet` sums duplicates, so the pairs are all there is to work out, once per pattern:
+
+```python
+import numpy as np, scipy.sparse as sp
+
+nnz = len(Ai)
+rows = sp.csr_matrix((np.ones(nnz), (Ai, np.arange(nnz))))
+p, q = (rows.T @ rows).nonzero()      # pairs of entries in the same row of A
+keep = Aj[p] <= Aj[q]                 # the upper triangle of A'A
+p, q = p[keep], q[keep]
+
+def lu_logdet_with_gradient(Ax):
+    return 0.5 * sparsax.logdet(Aj[p], Aj[q], Ax[p] * Ax[q], n=n)
+```
+
+On nearest-neighbor graphs at *n* = 10,000 the value and gradient together take 9 to 154 ms, for
+4 to 24 neighbors, or about 2 to 3 times one `lu_logdet`; use `lu_logdet` where the value is
+enough. Squaring `A` squares its condition number, so the result loses accuracy near a
+singularity: on `I − ρW` with 200 rows the relative error of the gradient is 1e-14 at ρ = 0.9,
+3e-10 at 0.999 and 3e-4 at 0.999999.
 
 ## Choice probabilities: `argmax_logprob`
 

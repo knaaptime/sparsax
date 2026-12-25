@@ -39,7 +39,6 @@ inline std::atomic<int> g_chol_ordering{kCholOrderingAuto};
 inline CacheLimit g_chol_cache_limit;                     // set_num_cache_size
 inline std::atomic<int64_t> g_num_factorizations{0};      // real refactors
 inline std::atomic<int64_t> g_num_ldl_conversions{0};     // Lldl copies built
-inline std::atomic<uint64_t> g_chol_generation{1};        // bumped by clear_cache
 
 // Free a factor from whichever thread drops the last reference.  CHOLMOD needs
 // *a* cholmod_common to free an object, not the one that allocated it.
@@ -91,10 +90,10 @@ struct CholPattern {
   FactorsInFlight in_flight;
   size_t next = 0;          // round-robin eviction cursor
   size_t factor_bytes = 0;  // the last factor cached
+  std::atomic<uint64_t> last_used{0};  // see PatternRegistry
   ~CholPattern() { chol_free_factor(&Lsym); }
 };
 
-inline std::mutex g_chol_reg_mtx;  // guards the pattern registry only
 inline PatternRegistry<CholPattern> g_chol_registry;
 
 // Per-thread CHOLMOD workspace, value buffer and solve workspaces.  XLA's
@@ -153,6 +152,7 @@ ffi::Error chol_selinv(const CholPattern* pat, CholNumeric* num, int64_t nnz, do
 
 // What the Python module needs.
 void chol_set_cache_size(int64_t cap);  // negative: the default
+void chol_trim_patterns(size_t cap);
 void chol_clear_cache();
 size_t chol_pattern_count();
 int64_t chol_factorizations();

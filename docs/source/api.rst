@@ -35,6 +35,7 @@ pay for the numeric refactorization.
    set_options
    clear_cache
    cache_size
+   set_pattern_cache_size
    factorization_count
 
 Factor tokens (hold a numeric factor open)

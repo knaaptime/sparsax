@@ -84,14 +84,13 @@ struct UmfPattern {
   FactorsInFlight in_flight;
   size_t next = 0;                  // round-robin eviction cursor
   size_t factor_bytes = 0;          // the last factor cached
+  std::atomic<uint64_t> last_used{0};  // see PatternRegistry
   ~UmfPattern() {
     if (symbolic) umfpack_di_free_symbolic(&symbolic);
   }
 };
 
-static std::mutex g_umf_reg_mtx;  // guards the shared pattern registry only
 static PatternRegistry<UmfPattern> g_umf_registry;
-static std::atomic<uint64_t> g_umf_generation{1};  // bumped by clear_cache
 static std::atomic<int64_t> g_umf_num_factorizations{0};
 
 // UMFPACK factor tokens: a slot holds a strong reference to the numeric factor, so
@@ -105,13 +104,13 @@ static TokenTable<UmfHeldFactor> g_umf_tokens(kTokenUmfpack, "sparsax(umfpack)")
 // Control and solve workspace (t_umf). So, unlike KLU, whose solve writes into
 // the factor, threads may solve against one shared factor concurrently.
 
-// Build the CSC structure and run umfpack_di_symbolic.  Caller holds g_umf_reg_mtx.
+// Build the CSC structure and run umfpack_di_symbolic.
 // Ax (the values of the call that first meets the pattern; may be null) goes to
 // umfpack_di_symbolic: its strategy test reads the diagonal, and without values
 // it assumes the unsymmetric strategy.  For I - rho W the symmetric strategy it
 // then picks makes every later numeric factorization 1.35-1.95x faster.  The
 // analysis stays valid for any values on the pattern.
-static std::shared_ptr<UmfPattern> umf_create_pattern_locked(
+static std::shared_ptr<UmfPattern> umf_create_pattern(
     const int32_t* Ai, const int32_t* Aj, const double* Ax, int64_t nnz,
     int64_t n, std::string* err) {
   auto e = std::make_shared<UmfPattern>();
@@ -139,7 +138,6 @@ static std::shared_ptr<UmfPattern> umf_create_pattern_locked(
     return nullptr;
   }
 
-  g_umf_registry[pattern_hash(Ai, Aj, nnz, n)].push_back(e);
   return e;
 }
 
@@ -151,7 +149,7 @@ struct UmfThreadLocal {
   bool ready = false;
   std::vector<double> csc, bcol, xcol, w;
   std::vector<int32_t> wi;
-  std::shared_ptr<UmfPattern> last_pat;  // see get_pattern
+  std::shared_ptr<UmfPattern> last_pat;  // see PatternRegistry
   uint64_t last_gen = 0;
   double* get() {
     if (!ready) {
@@ -168,10 +166,9 @@ static std::shared_ptr<UmfPattern> umf_get_pattern(const int32_t* Ai,
                                                    const double* Ax,
                                                    int64_t nnz, int64_t n,
                                                    std::string* err) {
-  return get_pattern(g_umf_reg_mtx, g_umf_registry, g_umf_generation, t_umf, Ai, Aj,
-                     nnz, n, [&] {
-                       return umf_create_pattern_locked(Ai, Aj, Ax, nnz, n, err);
-                     });
+  return g_umf_registry.get(t_umf, Ai, Aj, nnz, n, [&] {
+    return umf_create_pattern(Ai, Aj, Ax, nnz, n, err);
+  });
 }
 
 // Return a refcounted numeric factor for these COO values: hit the pattern's
@@ -312,7 +309,6 @@ struct UmfBackend {
   using Holder = UmfNumericHolder;
   using Held = UmfHeldFactor;
   static constexpr const char* kName = "sparsax(umfpack)";
-  static constexpr TokenIssuer kIssuer = kTokenUmfpack;
   static TokenTable<Held>& tokens() { return g_umf_tokens; }
   // The analysis reads the values of the call that first meets the pattern; a batch
   // offers its first element's.
@@ -342,24 +338,19 @@ struct UmfBackend {
 SPARSAX_DEFINE_LU_HANDLERS(SparsaxUmf, UmfBackend);
 
 void umf_set_cache_size(int64_t cap) {
-  trim_numeric_caches(g_umf_reg_mtx, g_umf_registry, g_umf_cache_limit.set(cap));
+  g_umf_registry.trim_factors(g_umf_cache_limit.set(cap));
 }
+
+void umf_trim_patterns(size_t cap) { g_umf_registry.trim_patterns(cap); }
 
 // Each pattern owns its numeric cache, so its factors are freed once no in-flight
 // solve still holds them.  Outstanding tokens go too.
 void umf_clear_cache() {
-  std::lock_guard<std::mutex> lk(g_umf_reg_mtx);
-  clear_patterns_locked(g_umf_registry);
-  g_umf_generation.fetch_add(1, std::memory_order_relaxed);
+  g_umf_registry.clear();
   g_umf_tokens.clear();
 }
 
-size_t umf_pattern_count() {
-  std::lock_guard<std::mutex> lk(g_umf_reg_mtx);
-  size_t count = 0;
-  for (auto& [h, chain] : g_umf_registry) count += chain.size();
-  return count;
-}
+size_t umf_pattern_count() { return g_umf_registry.size(); }
 
 int64_t umf_factorizations() {
   return g_umf_num_factorizations.load(std::memory_order_relaxed);

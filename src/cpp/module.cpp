@@ -201,6 +201,16 @@ NB_MODULE(sparsax_cpp, m) {
   // Newest factor tokens kept per backend (factor / lu_factor / umf_factor).
   m.def("set_token_cache_size", [](size_t n) { g_token_cap = n < 1 ? 1 : n; });
 
+  // Patterns kept per backend.  A negative size restores the default.
+  m.def("set_pattern_cache_size", [](int64_t n) {
+    const size_t cap = n < 0 ? kDefaultPatternCacheSize
+                             : static_cast<size_t>(std::max<int64_t>(1, n));
+    g_pattern_cap = cap;
+    chol_trim_patterns(cap);
+    klu_trim_patterns(cap);
+    umf_trim_patterns(cap);
+  });
+
   // Numeric factors retained per CHOLMOD pattern (default 32).
   m.def("set_num_cache_size", &chol_set_cache_size);
 

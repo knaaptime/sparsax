@@ -72,6 +72,7 @@ struct KluPattern {
   FactorsInFlight in_flight;
   size_t next = 0;                  // round-robin eviction cursor
   size_t factor_bytes = 0;          // the last factor cached
+  std::atomic<uint64_t> last_used{0};  // see PatternRegistry
   ~KluPattern() {
     if (symbolic) {
       klu_common c;
@@ -81,9 +82,7 @@ struct KluPattern {
   }
 };
 
-static std::mutex g_klu_reg_mtx;  // guards the shared pattern registry only
 static PatternRegistry<KluPattern> g_klu_registry;
-static std::atomic<uint64_t> g_klu_generation{1};  // bumped by clear_cache
 // Total numeric (re)factorizations, for tests/introspection (atomic: threaded).
 static std::atomic<int64_t> g_klu_num_factorizations{0};
 
@@ -114,8 +113,8 @@ static TokenTable<KluHeldFactor> g_klu_tokens(kTokenKlu, "sparsax(klu)");
 // them came from two threads solving into one shared workspace at once.)
 
 // Build full (non-symmetric) CSC — every entry, sorted by (col, row), duplicates
-// merged — and run klu_analyze. Caller holds g_klu_reg_mtx.
-static std::shared_ptr<KluPattern> klu_create_pattern_locked(
+// merged — and run klu_analyze.
+static std::shared_ptr<KluPattern> klu_create_pattern(
     const int32_t* Ai, const int32_t* Aj, int64_t nnz, int64_t n,
     std::string* err) {
   auto e = std::make_shared<KluPattern>();
@@ -136,7 +135,6 @@ static std::shared_ptr<KluPattern> klu_create_pattern_locked(
     return nullptr;
   }
 
-  g_klu_registry[pattern_hash(Ai, Aj, nnz, n)].push_back(e);
   return e;
 }
 
@@ -149,7 +147,7 @@ struct KluThreadLocal {
   klu_common common;
   bool ready = false;
   std::vector<double> csc, work, xwork;
-  std::shared_ptr<KluPattern> last_pat;  // see get_pattern
+  std::shared_ptr<KluPattern> last_pat;  // see PatternRegistry
   uint64_t last_gen = 0;
   klu_common* get() {
     if (!ready) {
@@ -165,10 +163,9 @@ static std::shared_ptr<KluPattern> klu_get_pattern(const int32_t* Ai,
                                                    const int32_t* Aj,
                                                    int64_t nnz, int64_t n,
                                                    std::string* err) {
-  return get_pattern(g_klu_reg_mtx, g_klu_registry, g_klu_generation, t_klu, Ai, Aj,
-                     nnz, n, [&] {
-                       return klu_create_pattern_locked(Ai, Aj, nnz, n, err);
-                     });
+  return g_klu_registry.get(t_klu, Ai, Aj, nnz, n, [&] {
+    return klu_create_pattern(Ai, Aj, nnz, n, err);
+  });
 }
 
 // Return a refcounted numeric factor for these COO values: hit the pattern's
@@ -380,7 +377,6 @@ struct KluBackend {
   using Holder = KluNumericHolder;
   using Held = KluHeldFactor;
   static constexpr const char* kName = "sparsax(klu)";
-  static constexpr TokenIssuer kIssuer = kTokenKlu;
   static TokenTable<Held>& tokens() { return g_klu_tokens; }
   static std::shared_ptr<Pattern> pattern(const int32_t* Ai, const int32_t* Aj,
                                           const double*, int64_t nnz, int64_t n,
@@ -456,24 +452,19 @@ LuWork klu_pattern_work(const int32_t* Ai, const int32_t* Aj, int64_t nnz, int64
 }
 
 void klu_set_cache_size(int64_t cap) {
-  trim_numeric_caches(g_klu_reg_mtx, g_klu_registry, g_klu_cache_limit.set(cap));
+  g_klu_registry.trim_factors(g_klu_cache_limit.set(cap));
 }
+
+void klu_trim_patterns(size_t cap) { g_klu_registry.trim_patterns(cap); }
 
 // Each pattern owns its numeric cache, so its factors are freed once no in-flight
 // solve still holds them.  Outstanding tokens go too.
 void klu_clear_cache() {
-  std::lock_guard<std::mutex> lk(g_klu_reg_mtx);
-  clear_patterns_locked(g_klu_registry);
-  g_klu_generation.fetch_add(1, std::memory_order_relaxed);
+  g_klu_registry.clear();
   g_klu_tokens.clear();
 }
 
-size_t klu_pattern_count() {
-  std::lock_guard<std::mutex> lk(g_klu_reg_mtx);
-  size_t count = 0;
-  for (auto& [h, chain] : g_klu_registry) count += chain.size();
-  return count;
-}
+size_t klu_pattern_count() { return g_klu_registry.size(); }
 
 int64_t klu_factorizations() {
   return g_klu_num_factorizations.load(std::memory_order_relaxed);

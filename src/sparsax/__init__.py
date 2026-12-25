@@ -106,6 +106,7 @@ __all__ = [
     "set_umf_cache_size",
     "set_num_cache_size",
     "set_token_cache_size",
+    "set_pattern_cache_size",
     "solve_bcoo",
     "logdet_bcoo",
     "update_solve_bcoo",
@@ -520,8 +521,9 @@ def solve(Ai, Aj, Ax, b, mode=MODE_A):
 
     Args:
         Ai: ``[n_nz]`` int32 — COO row indices.
-        Aj: ``[n_nz]`` int32 — COO column indices. Entries with ``Ai > Aj``
-            are ignored (the matrix is taken from the upper triangle).
+        Aj: ``[n_nz]`` int32 — COO column indices. The matrix is taken from the
+            upper triangle: entries with ``Ai > Aj`` are ignored, and a lower
+            triangle on its own is an error.
         Ax: ``[n_nz]`` float64 — COO values. Duplicates are summed.
         b: ``[n]`` or ``[n, n_rhs]`` float64 — right-hand side(s).
         mode: which system to solve, one of the ``MODE_*`` constants.
@@ -631,9 +633,10 @@ def lu_logdet(Ai, Aj, Ax, n):
     per-pattern factor cache with :func:`lu_solve`, so a ``lu_solve`` and a
     ``lu_logdet`` with identical values factorize only once.
 
-    Not differentiable (the non-symmetric logdet gradient is the full selected
-    inverse, which KLU does not expose). Use :func:`logdet` for symmetric ``A``
-    when a gradient is needed.
+    Not differentiable: the gradient is a selected inverse, which KLU does not
+    expose. When you need it, ``0.5 * logdet`` of ``A'A`` is the same number and is
+    differentiable; the README's "The gradient of an LU log-determinant" has the code.
+    For symmetric positive definite ``A`` use :func:`logdet` itself.
 
     Args:
         Ai, Aj: ``[n_nz]`` int32 — COO row/column indices (full matrix, no
@@ -868,9 +871,8 @@ def umf_logdet(Ai, Aj, Ax, n):
     Shares the per-pattern factor cache with :func:`umf_solve`, so an
     ``umf_solve`` and an ``umf_logdet`` at identical values factorize once.
 
-    Not differentiable — the non-symmetric logdet gradient is the full selected
-    inverse, which neither LU backend exposes. Use :func:`logdet` for symmetric
-    ``A`` when a gradient is needed.
+    Not differentiable, for the reason :func:`lu_logdet` gives, and with the same
+    way round it.
 
     Args:
         Ai, Aj: ``[n_nz]`` int32 — COO row/column indices (full matrix, no
@@ -1127,6 +1129,23 @@ def set_num_cache_size(n):
             ``None`` to restore the default.
     """
     _cpp.set_num_cache_size(_cache_size_code(n))
+
+
+def set_pattern_cache_size(n):
+    """Set how many sparsity patterns each backend remembers (default 32).
+
+    Each pattern keeps its symbolic analysis and its own cache of numeric factors,
+    which hold nearly all of the memory.  When a backend meets one pattern too many it
+    drops the least recently used, factors included.  Results do not change: a dropped
+    pattern is analyzed again when it comes back, which costs about as much as a
+    factorization, and tokens stay valid.  Raise ``n`` for a program that cycles
+    through more patterns than this.
+
+    Args:
+        n: the most patterns to keep for each of CHOLMOD, KLU and UMFPACK, or ``None``
+            for the default.
+    """
+    _cpp.set_pattern_cache_size(_cache_size_code(n))
 
 
 def set_token_cache_size(n):
