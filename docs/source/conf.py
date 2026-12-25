@@ -160,8 +160,8 @@ def linkcode_resolve(domain, info):
     if domain != "py" or not info["module"]:
         return None
     try:
-        filename = "sparsax/%s#L%d-L%d" % find_source()  # noqa: UP031
+        filename = "src/sparsax/%s#L%d-L%d" % find_source()  # noqa: UP031
     except Exception:
-        filename = info["module"].replace(".", "/") + ".py"
-    tag = "dev" if "dev" in release else ("v" + release)
+        filename = "src/" + info["module"].replace(".", "/") + ".py"
+    tag = "main" if "dev" in release else ("v" + release)
     return f"https://github.com/knaaptime/sparsax/blob/{tag}/{filename}"
