@@ -90,7 +90,7 @@ class TestCompiledOnce:
         def traced(*args, **kwargs):
             raise AssertionError("retraced")
 
-        monkeypatch.setattr(sparsax, "_coo_matvec", traced)
+        monkeypatch.setattr(sparsax._ffi, "_coo_matvec", traced)
         fn(Ai, Aj, 2.0 * Ax, b).block_until_ready()
 
     def test_the_caller_may_reuse_its_arrays(self):
