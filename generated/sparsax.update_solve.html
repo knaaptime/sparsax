@@ -983,6 +983,30 @@
   
   
     <li class="md-nav__item">
+      <a href="sparsax.set_pattern_cache_size.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    <span>sparsax.<wbr>set_<wbr>pattern_<wbr>cache_<wbr>size</span>
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="sparsax.factorization_count.html" class="md-nav__link">
         
   
@@ -1466,7 +1490,7 @@
 <h1 id="sparsax-update-solve">sparsax.update_solve<a class="headerlink" href="#sparsax-update-solve" title="Link to this heading">¶</a></h1>
 <dl class="py function objdesc">
 <dt class="sig sig-object highlight sig-wrap py" id="sparsax.update_solve">
-<span class="sig-prename descclassname"><span class="pre">sparsax.</span></span><span class="sig-name descname"><span class="pre">update_solve</span></span><span class="sig-paren">(</span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.Ai" title="sparsax.update_solve.Ai (Python parameter) — COO of the symmetric positive definite base matrix A, as in solve()."><span class="n"><span class="pre">Ai</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.Aj" title="sparsax.update_solve.Aj (Python parameter) — COO of the symmetric positive definite base matrix A, as in solve()."><span class="n"><span class="pre">Aj</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.Ax" title="sparsax.update_solve.Ax (Python parameter) — COO of the symmetric positive definite base matrix A, as in solve()."><span class="n"><span class="pre">Ax</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.C" title="sparsax.update_solve.C (Python parameter) — [n] or [n, k] float64 — the rank-k update columns."><span class="n"><span class="pre">C</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.b" title="sparsax.update_solve.b (Python parameter) — [n] or [n, n_rhs] float64 — right-hand side(s)."><span class="n"><span class="pre">b</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.downdate" title="sparsax.update_solve.downdate (Python parameter) — if True solve (A - C C') x = b (downdate); otherwise (A + C C') x = b (update)."><span class="n"><span class="pre">downdate</span></span></a><span class="o"><span class="pre">=</span></span><code class="code python default_value docutils literal highlight highlight-python"><span class="kc">False</span></code></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.mode" title="sparsax.update_solve.mode (Python parameter) — solve mode, as in solve()."><span class="n"><span class="pre">mode</span></span></a><span class="o"><span class="pre">=</span></span><code class="code python default_value docutils literal highlight highlight-python"><span class="mi">0</span></code></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.return_logdet" title="sparsax.update_solve.return_logdet (Python parameter) — if True also return log|A ± C C'| (computed from the same updated factor, so it is essentially free)."><span class="n"><span class="pre">return_logdet</span></span></a><span class="o"><span class="pre">=</span></span><code class="code python default_value docutils literal highlight highlight-python"><span class="kc">False</span></code></em></span><span class="sig-paren">)</span><a class="reference external" href="https://github.com/knaaptime/sparsax/blob/v0.12.0/sparsax/__init__.py#L1939-L2003"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#sparsax.update_solve" title="Link to this definition">¶</a></dt>
+<span class="sig-prename descclassname"><span class="pre">sparsax.</span></span><span class="sig-name descname"><span class="pre">update_solve</span></span><span class="sig-paren">(</span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.Ai" title="sparsax.update_solve.Ai (Python parameter) — COO of the symmetric positive definite base matrix A, as in solve()."><span class="n"><span class="pre">Ai</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.Aj" title="sparsax.update_solve.Aj (Python parameter) — COO of the symmetric positive definite base matrix A, as in solve()."><span class="n"><span class="pre">Aj</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.Ax" title="sparsax.update_solve.Ax (Python parameter) — COO of the symmetric positive definite base matrix A, as in solve()."><span class="n"><span class="pre">Ax</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.C" title="sparsax.update_solve.C (Python parameter) — [n] or [n, k] float64 — the rank-k update columns."><span class="n"><span class="pre">C</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.b" title="sparsax.update_solve.b (Python parameter) — [n] or [n, n_rhs] float64 — right-hand side(s)."><span class="n"><span class="pre">b</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.downdate" title="sparsax.update_solve.downdate (Python parameter) — if True solve (A - C C') x = b (downdate); otherwise (A + C C') x = b (update)."><span class="n"><span class="pre">downdate</span></span></a><span class="o"><span class="pre">=</span></span><code class="code python default_value docutils literal highlight highlight-python"><span class="kc">False</span></code></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.mode" title="sparsax.update_solve.mode (Python parameter) — solve mode, as in solve()."><span class="n"><span class="pre">mode</span></span></a><span class="o"><span class="pre">=</span></span><code class="code python default_value docutils literal highlight highlight-python"><span class="mi">0</span></code></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.update_solve.return_logdet" title="sparsax.update_solve.return_logdet (Python parameter) — if True also return log|A ± C C'| (computed from the same updated factor, so it is essentially free)."><span class="n"><span class="pre">return_logdet</span></span></a><span class="o"><span class="pre">=</span></span><code class="code python default_value docutils literal highlight highlight-python"><span class="kc">False</span></code></em></span><span class="sig-paren">)</span><a class="reference external" href="https://github.com/knaaptime/sparsax/blob/v0.13.0/src/sparsax/_cholmod.py#L453-L510"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#sparsax.update_solve" title="Link to this definition">¶</a></dt>
 <dd><p>Solve <code class="docutils literal notranslate"><span class="pre">(A</span> <span class="pre">±</span> <span class="pre">C</span> <span class="pre">C')</span> <span class="pre">x</span> <span class="pre">=</span> <span class="pre">b</span></code> via a rank-k update of <code class="docutils literal notranslate"><span class="pre">A</span></code>’s factor.</p>
 <p><code class="docutils literal notranslate"><span class="pre">A</span></code> (the COO matrix) is factored once and cached; each call rebuilds a
 working copy of that factor, applies CHOLMOD’s <code class="docutils literal notranslate"><span class="pre">cholmod_updown</span></code> for the
@@ -1579,7 +1603,7 @@ the same updated factor, so it is essentially free).</p>
     <script id="__config" type="application/json">{"base": "..", "features": ["navigation.sections", "navigation.top", "search.share", "search.suggest", "toc.follow", "toc.sticky", "content.code.copy", "content.action.edit"], "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike", "staticVersions": null, "versionPath": "https://knaaptime.github.io/sparsax/versions.json"}}</script>
     
       
-        <script src="../_static/sphinx_immaterial_theme.32136f45f91ae6956.min.js?v=a7a9472a"></script>
+        <script src="../_static/sphinx_immaterial_theme.ce3f826234c1e494c.min.js?v=6917d573"></script>
         <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
         <script src="../_static/copybutton.js?v=f281be69"></script>
     

@@ -576,6 +576,22 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Gradients &amp; the selected inverse">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#the-gradient-of-an-lu-log-determinant" class="md-nav__link">
+    
+    <span class="md-ellipsis">
+      <span>The gradient of an LU log-<wbr>determinant</span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -688,12 +704,12 @@ interchangeable and differ only in which graph they are fast on — see
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">vmap</span></code></strong>: <code class="docutils literal notranslate"><span class="pre">jax.vmap(solve)</span></code> lowers to a <em>single</em> native FFI call that loops over the
 batch in C++ (reusing the cached analysis), rather than XLA per-iteration dispatch. A batch
 of right-hand sides against fixed values is one multi-column solve on one factor.
-Composes with <code class="docutils literal notranslate"><span class="pre">grad</span></code> (<code class="docutils literal notranslate"><span class="pre">vmap(grad(solve))</span></code> batches too).</p></li>
-<li><p><strong>Autodiff</strong>: <code class="docutils literal notranslate"><span class="pre">solve</span></code> has a custom reverse-mode VJP in both <code class="docutils literal notranslate"><span class="pre">Ax</span></code> and <code class="docutils literal notranslate"><span class="pre">b</span></code>; <code class="docutils literal notranslate"><span class="pre">logdet</span></code> has one
-in <code class="docutils literal notranslate"><span class="pre">Ax</span></code> via the selected inverse. <code class="docutils literal notranslate"><span class="pre">lu_solve</span></code> is differentiable in <code class="docutils literal notranslate"><span class="pre">Ax</span></code> and <code class="docutils literal notranslate"><span class="pre">b</span></code> (transpose
-solve), as is <code class="docutils literal notranslate"><span class="pre">umf_solve</span></code>; <code class="docutils literal notranslate"><span class="pre">lu_logdet</span></code> and <code class="docutils literal notranslate"><span class="pre">umf_logdet</span></code> are not differentiable. Together
-<code class="docutils literal notranslate"><span class="pre">solve</span></code>/<code class="docutils literal notranslate"><span class="pre">logdet</span></code> give the gradient of a
-Gaussian log-density, so a precision matrix’s values can be fit by HMC/NUTS, VI, or
+Composes with <code class="docutils literal notranslate"><span class="pre">grad</span></code> (<code class="docutils literal notranslate"><span class="pre">vmap(grad(solve))</span></code> batches too). A batch shares one sparsity pattern;
+different patterns raise an error.</p></li>
+<li><p><strong>Autodiff</strong>: <code class="docutils literal notranslate"><span class="pre">solve</span></code>, <code class="docutils literal notranslate"><span class="pre">lu_solve</span></code> and <code class="docutils literal notranslate"><span class="pre">umf_solve</span></code> are differentiable in <code class="docutils literal notranslate"><span class="pre">Ax</span></code> and <code class="docutils literal notranslate"><span class="pre">b</span></code>, to any
+order, and <code class="docutils literal notranslate"><span class="pre">logdet</span></code> in <code class="docutils literal notranslate"><span class="pre">Ax</span></code>, once, via the selected inverse. <code class="docutils literal notranslate"><span class="pre">lu_logdet</span></code> and <code class="docutils literal notranslate"><span class="pre">umf_logdet</span></code> are
+not differentiable, but <code class="docutils literal notranslate"><span class="pre">logdet</span></code> of <code class="docutils literal notranslate"><span class="pre">A'A</span></code> <a class="reference internal" href="#the-gradient-of-an-lu-log-determinant"><span class="xref myst">gives their gradient</span></a>.
+Together <code class="docutils literal notranslate"><span class="pre">solve</span></code>/<code class="docutils literal notranslate"><span class="pre">logdet</span></code> give the gradient of a Gaussian log-density, so a precision matrix’s values can be fit by HMC/NUTS, VI, or
 empirical-Bayes optimization.</p></li>
 <li><p><strong>Factor-once primitives</strong> — <code class="docutils literal notranslate"><span class="pre">factor_solve</span></code> / <code class="docutils literal notranslate"><span class="pre">sample_gaussian</span></code> (CHOLMOD), <code class="docutils literal notranslate"><span class="pre">lu_factor</span></code> /
 <code class="docutils literal notranslate"><span class="pre">lu_solve_factor</span></code> (KLU), and <code class="docutils literal notranslate"><span class="pre">umf_factor</span></code> / <code class="docutils literal notranslate"><span class="pre">umf_solve_factor</span></code> (UMFPACK) factorize once and
@@ -705,6 +721,10 @@ NUTS sampler can differentiate through the sparse solve and log-determinant with
 through JAX/XLA.</p></li>
 </ul>
 <h2 id="installation">Installation<a class="headerlink" href="#installation" title="Link to this heading">¶</a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><code>pip<span class="w"> </span>install<span class="w"> </span>sparsax
+</code></pre></div>
+</div>
+<p>To build from source:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><code>conda<span class="w"> </span>env<span class="w"> </span>create<span class="w"> </span>-f<span class="w"> </span>environment.yml<span class="w">   </span><span class="c1"># suitesparse, jax, nanobind, cmake, ...</span>
 conda<span class="w"> </span>activate<span class="w"> </span>sparsax
 pip<span class="w"> </span>install<span class="w"> </span>--no-build-isolation<span class="w"> </span>.
@@ -726,7 +746,8 @@ pip<span class="w"> </span>install<span class="w"> </span>--no-build-isolation<s
 <span class="n">jax</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="s2">"jax_enable_x64"</span><span class="p">,</span> <span class="kc">True</span><span class="p">)</span>   <span class="c1"># required: CHOLMOD is float64</span>
 
 <span class="c1"># SPD matrix in COO form. Entries with Ai &lt;= Aj are used (upper triangle);</span>
-<span class="c1"># pass the full symmetric matrix or just its upper triangle.</span>
+<span class="c1"># pass the full symmetric matrix or just its upper triangle. A lower triangle</span>
+<span class="c1"># on its own raises an error.</span>
 <span class="n">Ai</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">],</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int32</span><span class="p">)</span>
 <span class="n">Aj</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">],</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int32</span><span class="p">)</span>
 <span class="n">Ax</span> <span class="o">=</span> <span class="n">jnp</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="mf">4.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">,</span> <span class="mf">5.0</span><span class="p">,</span> <span class="mf">2.0</span><span class="p">,</span> <span class="mf">2.0</span><span class="p">,</span> <span class="mf">6.0</span><span class="p">])</span>
@@ -769,9 +790,9 @@ pip<span class="w"> </span>install<span class="w"> </span>--no-build-isolation<s
 </div>
 <p>KLU shares the same caching story as CHOLMOD: the sparsity pattern’s fill-reducing analysis is
 computed once and cached, and under <code class="docutils literal notranslate"><span class="pre">jax.vmap</span></code> the whole batch is solved in a single native FFI
-call. <code class="docutils literal notranslate"><span class="pre">lu_solve</span></code> is differentiable in <code class="docutils literal notranslate"><span class="pre">Ax</span></code> and <code class="docutils literal notranslate"><span class="pre">b</span></code> (transpose solve); <code class="docutils literal notranslate"><span class="pre">lu_logdet</span></code> is not differentiable
-(the non-symmetric logdet gradient is the full selected inverse, which KLU does not expose —
-use <code class="docutils literal notranslate"><span class="pre">logdet</span></code> for symmetric <code class="docutils literal notranslate"><span class="pre">A</span></code> when a gradient is needed).</p>
+call. <code class="docutils literal notranslate"><span class="pre">lu_solve</span></code> is differentiable in <code class="docutils literal notranslate"><span class="pre">Ax</span></code> and <code class="docutils literal notranslate"><span class="pre">b</span></code> (transpose solve); <code class="docutils literal notranslate"><span class="pre">lu_logdet</span></code> is not differentiable:
+its gradient is a selected inverse, which KLU does not expose. When you need it, use
+<a class="reference internal" href="#the-gradient-of-an-lu-log-determinant"><span class="xref myst"><code class="docutils literal notranslate"><span class="pre">logdet</span></code> of <code class="docutils literal notranslate"><span class="pre">A'A</span></code></span></a>.</p>
 <h2 id="two-lu-backends-klu-vs-umfpack">Two LU backends: KLU vs UMFPACK<a class="headerlink" href="#two-lu-backends-klu-vs-umfpack" title="Link to this heading">¶</a></h2>
 <p><code class="docutils literal notranslate"><span class="pre">umf_*</span></code> mirrors <code class="docutils literal notranslate"><span class="pre">lu_*</span></code> function for function — same arguments, same results, same JIT / <code class="docutils literal notranslate"><span class="pre">vmap</span></code> /
 autodiff behaviour — over SuiteSparse <strong>UMFPACK</strong> instead of KLU:</p>
@@ -877,13 +898,16 @@ output — <code class="docutils literal notranslate"><span class="pre">factor</
 <code class="docutils literal notranslate"><span class="pre">umf_logdet_factor</span></code> (UMFPACK) return an opaque token carrying a strong reference
 to the numeric factor, guaranteeing reuse inside <code class="docutils literal notranslate"><span class="pre">lax.fori_loop</span></code> without relying on a host-side
 cache surviving JIT-compiled iterations.</p>
-<p>Tokens are plain arrays with no destructor, so each backend keeps only its 64 newest
-(<code class="docutils literal notranslate"><span class="pre">set_token_cache_size</span></code> changes it) and releases the rest; a released token raises a
-“stale factor token” error. Hold a token across at most that many newer factorizations of its
-backend, or refactor. A token works only with its own backend’s functions and a <code class="docutils literal notranslate"><span class="pre">b</span></code> of the
+<p>Tokens are plain arrays with no destructor, so each backend releases a token once it has issued
+64 newer ones (<code class="docutils literal notranslate"><span class="pre">set_token_cache_size</span></code> changes it); a released token raises a
+“stale factor token” error. The tokens of one <code class="docutils literal notranslate"><span class="pre">vmap(factor)</span></code> do not count against each other, so
+a batch of any size is usable when it is returned. A token works only with its own backend’s functions and a <code class="docutils literal notranslate"><span class="pre">b</span></code> of the
 factor’s size; anything else raises an error.</p>
-<p>Once a pattern’s value cache is full (<code class="docutils literal notranslate"><span class="pre">set_lu_cache_size</span></code>, <code class="docutils literal notranslate"><span class="pre">set_umf_cache_size</span></code>,
-<code class="docutils literal notranslate"><span class="pre">set_num_cache_size</span></code>; 32 by default), a factorization at new values reuses the storage of the
+<p>Each pattern keeps its last 32 numeric factors, or a whole <code class="docutils literal notranslate"><span class="pre">vmap</span></code> batch if that is larger and its
+factors take no more than 1 GiB together, so that a vmapped log-density and its gradient factor
+once per chain. <code class="docutils literal notranslate"><span class="pre">set_num_cache_size</span></code>, <code class="docutils literal notranslate"><span class="pre">set_lu_cache_size</span></code> and <code class="docutils literal notranslate"><span class="pre">set_umf_cache_size</span></code> fix the number
+instead. Each backend keeps its 32 most recently used patterns (<code class="docutils literal notranslate"><span class="pre">set_pattern_cache_size</span></code>); one that
+returns after being dropped is analyzed again. Once the value cache is full, a factorization at new values reuses the storage of the
 factor it evicts, provided no token or in-flight solve still holds it: CHOLMOD refactors it in
 place, and KLU runs <code class="docutils literal notranslate"><span class="pre">klu_refactor</span></code> on its pivot sequence (1.2–1.8× cheaper than <code class="docutils literal notranslate"><span class="pre">klu_factor</span></code>),
 falling back to a full factorization if the reciprocal pivot growth collapses. UMFPACK’s symbolic
@@ -923,7 +947,7 @@ separate <code class="docutils literal notranslate"><span class="pre">solve</spa
 <code class="docutils literal notranslate"><span class="pre">solve</span></code>/<code class="docutils literal notranslate"><span class="pre">logdet</span></code> when you need gradients.</p>
 <p>The KLU analogue is <code class="docutils literal notranslate"><span class="pre">lu_factor</span></code> + <code class="docutils literal notranslate"><span class="pre">lu_solve_factor</span></code> (+ <code class="docutils literal notranslate"><span class="pre">lu_logdet_factor</span></code>): factorize once,
 then issue an unbounded sequence of solves (and a logdet) against the same LU factor inside a
-JIT-compiled loop, without re-hashing <code class="docutils literal notranslate"><span class="pre">Ax</span></code> or risking LRU eviction mid-sweep.</p>
+JIT-compiled loop, without re-hashing <code class="docutils literal notranslate"><span class="pre">Ax</span></code> or risking eviction mid-sweep.</p>
 <h2 id="gradients-the-selected-inverse">Gradients &amp; the selected inverse<a class="headerlink" href="#gradients-the-selected-inverse" title="Link to this heading">¶</a></h2>
 <p><code class="docutils literal notranslate"><span class="pre">solve</span></code> and <code class="docutils literal notranslate"><span class="pre">logdet</span></code> are the two halves of a Gaussian log-density’s gradient, so a precision
 matrix <code class="docutils literal notranslate"><span class="pre">A(θ)</span></code> with a fixed pattern and θ-dependent values can be fit by gradient-based
@@ -956,6 +980,27 @@ cached factor (a transpose solve for the LU backends), so derivatives of <strong
 forward and reverse mode, including exact Hessians and Hessian-vector products for Newton and
 trust-region methods. <code class="docutils literal notranslate"><span class="pre">logdet</span></code>’s rule is first-order only, and neither <code class="docutils literal notranslate"><span class="pre">lu_logdet</span></code> nor
 <code class="docutils literal notranslate"><span class="pre">umf_logdet</span></code> is differentiable.</p>
+<h3 id="the-gradient-of-an-lu-log-determinant">The gradient of an LU log-determinant<a class="headerlink" href="#the-gradient-of-an-lu-log-determinant" title="Link to this heading">¶</a></h3>
+<p>For a non-symmetric <code class="docutils literal notranslate"><span class="pre">A</span></code>, <code class="docutils literal notranslate"><span class="pre">log|det</span> <span class="pre">A|</span> <span class="pre">=</span> <span class="pre">½</span> <span class="pre">log</span> <span class="pre">det(A'A)</span></code>, and <code class="docutils literal notranslate"><span class="pre">A'A</span></code> is symmetric positive definite,
+so <code class="docutils literal notranslate"><span class="pre">logdet</span></code> can differentiate it. Its entries are products of pairs of entries of <code class="docutils literal notranslate"><span class="pre">A</span></code> in one row,
+and <code class="docutils literal notranslate"><span class="pre">logdet</span></code> sums duplicates, so the pairs are all there is to work out, once per pattern:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span><span class="o">,</span><span class="w"> </span><span class="nn">scipy.sparse</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">sp</span>
+
+<span class="n">nnz</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">Ai</span><span class="p">)</span>
+<span class="n">rows</span> <span class="o">=</span> <span class="n">sp</span><span class="o">.</span><span class="n">csr_matrix</span><span class="p">((</span><span class="n">np</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="n">nnz</span><span class="p">),</span> <span class="p">(</span><span class="n">Ai</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">nnz</span><span class="p">))))</span>
+<span class="n">p</span><span class="p">,</span> <span class="n">q</span> <span class="o">=</span> <span class="p">(</span><span class="n">rows</span><span class="o">.</span><span class="n">T</span> <span class="o">@</span> <span class="n">rows</span><span class="p">)</span><span class="o">.</span><span class="n">nonzero</span><span class="p">()</span>      <span class="c1"># pairs of entries in the same row of A</span>
+<span class="n">keep</span> <span class="o">=</span> <span class="n">Aj</span><span class="p">[</span><span class="n">p</span><span class="p">]</span> <span class="o">&lt;=</span> <span class="n">Aj</span><span class="p">[</span><span class="n">q</span><span class="p">]</span>                 <span class="c1"># the upper triangle of A'A</span>
+<span class="n">p</span><span class="p">,</span> <span class="n">q</span> <span class="o">=</span> <span class="n">p</span><span class="p">[</span><span class="n">keep</span><span class="p">],</span> <span class="n">q</span><span class="p">[</span><span class="n">keep</span><span class="p">]</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">lu_logdet_with_gradient</span><span class="p">(</span><span class="n">Ax</span><span class="p">):</span>
+    <span class="k">return</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">sparsax</span><span class="o">.</span><span class="n">logdet</span><span class="p">(</span><span class="n">Aj</span><span class="p">[</span><span class="n">p</span><span class="p">],</span> <span class="n">Aj</span><span class="p">[</span><span class="n">q</span><span class="p">],</span> <span class="n">Ax</span><span class="p">[</span><span class="n">p</span><span class="p">]</span> <span class="o">*</span> <span class="n">Ax</span><span class="p">[</span><span class="n">q</span><span class="p">],</span> <span class="n">n</span><span class="o">=</span><span class="n">n</span><span class="p">)</span>
+</code></pre></div>
+</div>
+<p>On nearest-neighbor graphs at <em>n</em> = 10,000 the value and gradient together take 9 to 154 ms, for
+4 to 24 neighbors, or about 2 to 3 times one <code class="docutils literal notranslate"><span class="pre">lu_logdet</span></code>; use <code class="docutils literal notranslate"><span class="pre">lu_logdet</span></code> where the value is
+enough. Squaring <code class="docutils literal notranslate"><span class="pre">A</span></code> squares its condition number, so the result loses accuracy near a
+singularity: on <code class="docutils literal notranslate"><span class="pre">I</span> <span class="pre">−</span> <span class="pre">ρW</span></code> with 200 rows the relative error of the gradient is 1e-14 at ρ = 0.9,
+3e-10 at 0.999 and 3e-4 at 0.999999.</p>
 <h2 id="choice-probabilities-argmax-logprob">Choice probabilities: <code class="docutils literal notranslate"><span class="pre">argmax_logprob</span></code><a class="headerlink" href="#choice-probabilities-argmax-logprob" title="Link to this heading">¶</a></h2>
 <p><code class="docutils literal notranslate"><span class="pre">argmax_logprob</span></code> scores which component of a sparse-precision Gaussian is largest:
 <code class="docutils literal notranslate"><span class="pre">log</span> <span class="pre">P(argmax_k</span> <span class="pre">x_k</span> <span class="pre">=</span> <span class="pre">j)</span></code> for <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">~</span> <span class="pre">N(mean,</span> <span class="pre">A⁻¹)</span></code>. That is the choice probability of a
@@ -1144,7 +1189,7 @@ conversion: to run on JAX, use the JAX frontend above.</p>
     <script id="__config" type="application/json">{"base": ".", "features": ["navigation.sections", "navigation.top", "search.share", "search.suggest", "toc.follow", "toc.sticky", "content.code.copy", "content.action.edit"], "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike", "staticVersions": null, "versionPath": "https://knaaptime.github.io/sparsax/versions.json"}}</script>
     
       
-        <script src="_static/sphinx_immaterial_theme.32136f45f91ae6956.min.js?v=a7a9472a"></script>
+        <script src="_static/sphinx_immaterial_theme.ce3f826234c1e494c.min.js?v=6917d573"></script>
         <script src="_static/clipboard.min.js?v=a7894cd8"></script>
         <script src="_static/copybutton.js?v=f281be69"></script>
     

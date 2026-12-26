@@ -794,6 +794,30 @@
   
   
     <li class="md-nav__item">
+      <a href="sparsax.set_pattern_cache_size.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    <span>sparsax.<wbr>set_<wbr>pattern_<wbr>cache_<wbr>size</span>
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="sparsax.factorization_count.html" class="md-nav__link">
         
   
@@ -923,7 +947,7 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_1_1_20" checked>
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_1_1_21" checked>
         
           
           <div class="md-nav__link md-nav__container">
@@ -940,14 +964,14 @@
             </a>
             
               
-              <label class="md-nav__link " for="__nav_3_1_1_20" id="__nav_3_1_1_20_label" tabindex="0">
+              <label class="md-nav__link " for="__nav_3_1_1_21" id="__nav_3_1_1_21_label" tabindex="0">
                 <span class="md-nav__icon md-icon"></span>
               </label>
             
           </div>
         
-        <nav class="md-nav" data-md-level="4" aria-labelledby="__nav_3_1_1_20_label" aria-expanded="true">
-          <label class="md-nav__title" for="__nav_3_1_1_20">
+        <nav class="md-nav" data-md-level="4" aria-labelledby="__nav_3_1_1_21_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_3_1_1_21">
             <span class="md-nav__icon md-icon"></span>
             <span>UMFPACK factor tokens</span>
           </label>
@@ -1502,13 +1526,13 @@
 <h1 id="sparsax-umf-factor">sparsax.umf_factor<a class="headerlink" href="#sparsax-umf-factor" title="Link to this heading">¶</a></h1>
 <dl class="py function objdesc">
 <dt class="sig sig-object highlight py" id="sparsax.umf_factor">
-<span class="sig-prename descclassname"><span class="pre">sparsax.</span></span><span class="sig-name descname"><span class="pre">umf_factor</span></span><span class="sig-paren">(</span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.umf_factor.Ai" title="sparsax.umf_factor.Ai (Python parameter) — [n_nz] int32 — COO row/column indices (full matrix)."><span class="n"><span class="pre">Ai</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.umf_factor.Aj" title="sparsax.umf_factor.Aj (Python parameter) — [n_nz] int32 — COO row/column indices (full matrix)."><span class="n"><span class="pre">Aj</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.umf_factor.Ax" title="sparsax.umf_factor.Ax (Python parameter) — [n_nz] float64 — COO values."><span class="n"><span class="pre">Ax</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.umf_factor.n" title="sparsax.umf_factor.n (Python parameter) — matrix dimension (static Python int)."><span class="n"><span class="pre">n</span></span></a></em></span><span class="sig-paren">)</span><a class="reference external" href="https://github.com/knaaptime/sparsax/blob/v0.12.0/sparsax/__init__.py#L1294-L1324"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#sparsax.umf_factor" title="Link to this definition">¶</a></dt>
+<span class="sig-prename descclassname"><span class="pre">sparsax.</span></span><span class="sig-name descname"><span class="pre">umf_factor</span></span><span class="sig-paren">(</span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.umf_factor.Ai" title="sparsax.umf_factor.Ai (Python parameter) — [n_nz] int32 — COO row/column indices (full matrix)."><span class="n"><span class="pre">Ai</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.umf_factor.Aj" title="sparsax.umf_factor.Aj (Python parameter) — [n_nz] int32 — COO row/column indices (full matrix)."><span class="n"><span class="pre">Aj</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.umf_factor.Ax" title="sparsax.umf_factor.Ax (Python parameter) — [n_nz] float64 — COO values."><span class="n"><span class="pre">Ax</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.umf_factor.n" title="sparsax.umf_factor.n (Python parameter) — matrix dimension (static Python int)."><span class="n"><span class="pre">n</span></span></a></em></span><span class="sig-paren">)</span><a class="reference external" href="https://github.com/knaaptime/sparsax/blob/v0.13.0/src/sparsax/_umfpack.py#L144-L165"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#sparsax.umf_factor" title="Link to this definition">¶</a></dt>
 <dd><p>Factor general (non-symmetric) <code class="docutils literal notranslate"><span class="pre">A</span></code> once via UMFPACK, return a token.</p>
 <p>The UMFPACK counterpart of <a class="reference internal" href="sparsax.lu_factor.html#sparsax.lu_factor" title="sparsax.lu_factor (Python function) — Factor general (non-symmetric) A once via KLU, return a token."><code class="xref py py-func docutils literal notranslate"><span class="pre">lu_factor()</span></code></a>. The token is an opaque
 <code class="docutils literal notranslate"><span class="pre">int64[2]</span></code> array carrying a strong reference to a UMFPACK numeric factor
 held in the extension’s token table; pass it to <a class="reference internal" href="sparsax.umf_solve_factor.html#sparsax.umf_solve_factor" title="sparsax.umf_solve_factor (Python function) — Solve A x = b (or A^T x = b) using a pre-computed UMFPACK factor."><code class="xref py py-func docutils literal notranslate"><span class="pre">umf_solve_factor()</span></code></a> and
 <a class="reference internal" href="sparsax.umf_logdet_factor.html#sparsax.umf_logdet_factor" title="sparsax.umf_logdet_factor (Python function) — Return log|det(A)| from a pre-computed UMFPACK factor (no refactor)."><code class="xref py py-func docutils literal notranslate"><span class="pre">umf_logdet_factor()</span></code></a> to issue an unbounded sequence of solves and a
-logdet against the same factor. The per-pattern LRU cannot evict the factor
+logdet against the same factor. The per-pattern cache cannot evict the factor
 while the token is live.</p>
 <p>Not differentiable. Use <a class="reference internal" href="sparsax.umf_solve.html#sparsax.umf_solve" title="sparsax.umf_solve (Python function) — Solve A x = b for a general (non-symmetric) sparse A via UMFPACK."><code class="xref py py-func docutils literal notranslate"><span class="pre">umf_solve()</span></code></a> when gradients are needed.</p>
 <dl class="field-list simple">
@@ -1596,7 +1620,7 @@ while the token is live.</p>
     <script id="__config" type="application/json">{"base": "..", "features": ["navigation.sections", "navigation.top", "search.share", "search.suggest", "toc.follow", "toc.sticky", "content.code.copy", "content.action.edit"], "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike", "staticVersions": null, "versionPath": "https://knaaptime.github.io/sparsax/versions.json"}}</script>
     
       
-        <script src="../_static/sphinx_immaterial_theme.32136f45f91ae6956.min.js?v=a7a9472a"></script>
+        <script src="../_static/sphinx_immaterial_theme.ce3f826234c1e494c.min.js?v=6917d573"></script>
         <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
         <script src="../_static/copybutton.js?v=f281be69"></script>
     

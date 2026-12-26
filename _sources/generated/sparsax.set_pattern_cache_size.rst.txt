@@ -1,0 +1,6 @@
+﻿sparsax.set\_pattern\_cache\_size
+=================================
+
+.. currentmodule:: sparsax
+
+.. autofunction:: set_pattern_cache_size

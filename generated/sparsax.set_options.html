@@ -903,6 +903,30 @@
   
   
     <li class="md-nav__item">
+      <a href="sparsax.set_pattern_cache_size.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    <span>sparsax.<wbr>set_<wbr>pattern_<wbr>cache_<wbr>size</span>
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="sparsax.factorization_count.html" class="md-nav__link">
         
   
@@ -1306,7 +1330,7 @@
 <h1 id="sparsax-set-options">sparsax.set_options<a class="headerlink" href="#sparsax-set-options" title="Link to this heading">¶</a></h1>
 <dl class="py function objdesc">
 <dt class="sig sig-object highlight sig-wrap py" id="sparsax.set_options">
-<span class="sig-prename descclassname"><span class="pre">sparsax.</span></span><span class="sig-name descname"><span class="pre">set_options</span></span><span class="sig-paren">(</span><span class="sig-param-decl"><em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.set_options.supernodal" title="sparsax.set_options.supernodal (Python parameter) — &quot;auto&quot; (CHOLMOD decides, the initial value), &quot;simplicial&quot; (faster triangular solves on very sparse matrices), or &quot;supernodal&quot; (BLAS-based, faster factorization on denser problems)."><span class="n"><span class="pre">supernodal</span></span></a><span class="o"><span class="pre">=</span></span><code class="code python default_value docutils literal highlight highlight-python"><span class="kc">None</span></code></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.set_options.on_failure" title="sparsax.set_options.on_failure (Python parameter) — what a factorization that fails on the numbers does, in every backend and in the PyTensor frontend: the matrix is not positive definite, or it is singular, or a value is not finite. &quot;raise&quot; (the initial value) raises an error, which aborts the whole computation, vmap batch included."><span class="n"><span class="pre">on_failure</span></span></a><span class="o"><span class="pre">=</span></span><code class="code python default_value docutils literal highlight highlight-python"><span class="kc">None</span></code></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.set_options.ordering" title="sparsax.set_options.ordering (Python parameter) — the fill-reducing ordering behind CHOLMOD's analysis. &quot;auto&quot; (the initial value) lets CHOLMOD try AMD and turn to METIS when AMD's fill looks poor."><span class="n"><span class="pre">ordering</span></span></a><span class="o"><span class="pre">=</span></span><code class="code python default_value docutils literal highlight highlight-python"><span class="kc">None</span></code></em></span><span class="sig-paren">)</span><a class="reference external" href="https://github.com/knaaptime/sparsax/blob/v0.12.0/sparsax/__init__.py#L2288-L2332"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#sparsax.set_options" title="Link to this definition">¶</a></dt>
+<span class="sig-prename descclassname"><span class="pre">sparsax.</span></span><span class="sig-name descname"><span class="pre">set_options</span></span><span class="sig-paren">(</span><span class="sig-param-decl"><em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.set_options.supernodal" title="sparsax.set_options.supernodal (Python parameter) — &quot;auto&quot; (CHOLMOD decides, the initial value), &quot;simplicial&quot; (faster triangular solves on very sparse matrices), or &quot;supernodal&quot; (BLAS-based, faster factorization on denser problems)."><span class="n"><span class="pre">supernodal</span></span></a><span class="o"><span class="pre">=</span></span><code class="code python default_value docutils literal highlight highlight-python"><span class="kc">None</span></code></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.set_options.on_failure" title="sparsax.set_options.on_failure (Python parameter) — what a factorization that fails on the numbers does, in every backend and in the PyTensor frontend: the matrix is not positive definite, or it is singular, or a value is not finite. &quot;raise&quot; (the initial value) raises an error, which aborts the whole computation, vmap batch included."><span class="n"><span class="pre">on_failure</span></span></a><span class="o"><span class="pre">=</span></span><code class="code python default_value docutils literal highlight highlight-python"><span class="kc">None</span></code></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.set_options.ordering" title="sparsax.set_options.ordering (Python parameter) — the fill-reducing ordering behind CHOLMOD's analysis. &quot;auto&quot; (the initial value) lets CHOLMOD try AMD and turn to METIS when AMD's fill looks poor."><span class="n"><span class="pre">ordering</span></span></a><span class="o"><span class="pre">=</span></span><code class="code python default_value docutils literal highlight highlight-python"><span class="kc">None</span></code></em></span><span class="sig-paren">)</span><a class="reference external" href="https://github.com/knaaptime/sparsax/blob/v0.13.0/src/sparsax/_settings.py#L89-L133"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#sparsax.set_options" title="Link to this definition">¶</a></dt>
 <dd><p>Configure sparsax for this process.  An option left out keeps its value.</p>
 <dl class="field-list simple">
 <dt class="field-odd" id="sparsax.set_options-parameters">Parameters<span class="colon">:</span><a class="headerlink" href="#sparsax.set_options-parameters" title="Permalink to this headline">¶</a></dt>
@@ -1406,7 +1430,7 @@ own orderings.</p>
     <script id="__config" type="application/json">{"base": "..", "features": ["navigation.sections", "navigation.top", "search.share", "search.suggest", "toc.follow", "toc.sticky", "content.code.copy", "content.action.edit"], "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike", "staticVersions": null, "versionPath": "https://knaaptime.github.io/sparsax/versions.json"}}</script>
     
       
-        <script src="../_static/sphinx_immaterial_theme.32136f45f91ae6956.min.js?v=a7a9472a"></script>
+        <script src="../_static/sphinx_immaterial_theme.ce3f826234c1e494c.min.js?v=6917d573"></script>
         <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
         <script src="../_static/copybutton.js?v=f281be69"></script>
     

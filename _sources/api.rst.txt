@@ -35,6 +35,7 @@ pay for the numeric refactorization.
    set_options
    clear_cache
    cache_size
+   set_pattern_cache_size
    factorization_count
 
 Factor tokens (hold a numeric factor open)
@@ -81,7 +82,7 @@ KLU factor tokens
 The non-symmetric analogue of the CHOLMOD factor tokens: factor general ``A``
 once via KLU, then issue an unbounded sequence of solves (``A x = b`` or
 ``A^T x = b``) and a logdet against the held factor. The token holds a strong
-reference to the numeric factor, so the per-pattern LRU cannot evict it while
+reference to the numeric factor, so the per-pattern cache cannot evict it while
 the token is live. Not differentiable.
 
 .. autosummary::

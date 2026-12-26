@@ -794,6 +794,30 @@
   
   
     <li class="md-nav__item">
+      <a href="sparsax.set_pattern_cache_size.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    <span>sparsax.<wbr>set_<wbr>pattern_<wbr>cache_<wbr>size</span>
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="sparsax.factorization_count.html" class="md-nav__link">
         
   
@@ -851,7 +875,7 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_1_1_17" checked>
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_1_1_18" checked>
         
           
           <div class="md-nav__link md-nav__container">
@@ -868,14 +892,14 @@
             </a>
             
               
-              <label class="md-nav__link " for="__nav_3_1_1_17" id="__nav_3_1_1_17_label" tabindex="0">
+              <label class="md-nav__link " for="__nav_3_1_1_18" id="__nav_3_1_1_18_label" tabindex="0">
                 <span class="md-nav__icon md-icon"></span>
               </label>
             
           </div>
         
-        <nav class="md-nav" data-md-level="4" aria-labelledby="__nav_3_1_1_17_label" aria-expanded="true">
-          <label class="md-nav__title" for="__nav_3_1_1_17">
+        <nav class="md-nav" data-md-level="4" aria-labelledby="__nav_3_1_1_18_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_3_1_1_18">
             <span class="md-nav__icon md-icon"></span>
             <span>Sparse LU <wbr>(KLU)</span>
           </label>
@@ -1546,18 +1570,19 @@
 <h1 id="sparsax-lu-logdet">sparsax.lu_logdet<a class="headerlink" href="#sparsax-lu-logdet" title="Link to this heading">¶</a></h1>
 <dl class="py function objdesc">
 <dt class="sig sig-object highlight py" id="sparsax.lu_logdet">
-<span class="sig-prename descclassname"><span class="pre">sparsax.</span></span><span class="sig-name descname"><span class="pre">lu_logdet</span></span><span class="sig-paren">(</span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.lu_logdet.Ai" title="sparsax.lu_logdet.Ai (Python parameter) — [n_nz] int32 — COO row/column indices (full matrix, no upper-triangle folding, unlike logdet())."><span class="n"><span class="pre">Ai</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.lu_logdet.Aj" title="sparsax.lu_logdet.Aj (Python parameter) — [n_nz] int32 — COO row/column indices (full matrix, no upper-triangle folding, unlike logdet())."><span class="n"><span class="pre">Aj</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.lu_logdet.Ax" title="sparsax.lu_logdet.Ax (Python parameter) — [n_nz] float64 — COO values."><span class="n"><span class="pre">Ax</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.lu_logdet.n" title="sparsax.lu_logdet.n (Python parameter) — matrix dimension (static Python int)."><span class="n"><span class="pre">n</span></span></a></em></span><span class="sig-paren">)</span><a class="reference external" href="https://github.com/knaaptime/sparsax/blob/v0.12.0/sparsax/__init__.py#L668-L705"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#sparsax.lu_logdet" title="Link to this definition">¶</a></dt>
+<span class="sig-prename descclassname"><span class="pre">sparsax.</span></span><span class="sig-name descname"><span class="pre">lu_logdet</span></span><span class="sig-paren">(</span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.lu_logdet.Ai" title="sparsax.lu_logdet.Ai (Python parameter) — [n_nz] int32 — COO row/column indices (full matrix, no upper-triangle folding, unlike logdet())."><span class="n"><span class="pre">Ai</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.lu_logdet.Aj" title="sparsax.lu_logdet.Aj (Python parameter) — [n_nz] int32 — COO row/column indices (full matrix, no upper-triangle folding, unlike logdet())."><span class="n"><span class="pre">Aj</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.lu_logdet.Ax" title="sparsax.lu_logdet.Ax (Python parameter) — [n_nz] float64 — COO values."><span class="n"><span class="pre">Ax</span></span></a></em>, </span><span class="sig-param-decl"><em class="sig-param"><a class="n reference internal" href="#sparsax.lu_logdet.n" title="sparsax.lu_logdet.n (Python parameter) — matrix dimension (static Python int)."><span class="n"><span class="pre">n</span></span></a></em></span><span class="sig-paren">)</span><a class="reference external" href="https://github.com/knaaptime/sparsax/blob/v0.13.0/src/sparsax/_klu.py#L67-L96"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#sparsax.lu_logdet" title="Link to this definition">¶</a></dt>
 <dd><p>Log-determinant of a general (non-symmetric) sparse matrix via KLU.</p>
 <p>The non-symmetric counterpart of <a class="reference internal" href="sparsax.logdet.html#sparsax.logdet" title="sparsax.logdet (Python function) — Log-determinant of a symmetric positive definite sparse matrix."><code class="xref py py-func docutils literal notranslate"><span class="pre">logdet()</span></code></a>: computes
 <code class="docutils literal notranslate"><span class="pre">log|det(A)|</span></code> from the KLU factor’s <code class="docutils literal notranslate"><span class="pre">U</span></code> diagonal (plus the row-scale
 correction), an <code class="docutils literal notranslate"><span class="pre">O(n)</span></code> C-side sum. Use it when <code class="docutils literal notranslate"><span class="pre">A</span></code> is not symmetric
 positive definite — e.g. <code class="docutils literal notranslate"><span class="pre">A</span> <span class="pre">=</span> <span class="pre">I</span> <span class="pre">-</span> <span class="pre">rho</span> <span class="pre">W</span></code> for a row-standardised spatial
 weights matrix <code class="docutils literal notranslate"><span class="pre">W</span></code>. Works inside <code class="docutils literal notranslate"><span class="pre">&#64;jax.jit</span></code> / <code class="docutils literal notranslate"><span class="pre">lax.scan</span></code>; shares the
-per-pattern LRU factor cache with <a class="reference internal" href="sparsax.lu_solve.html#sparsax.lu_solve" title="sparsax.lu_solve (Python function) — Solve A x = b for a general (non-symmetric) sparse A via KLU."><code class="xref py py-func docutils literal notranslate"><span class="pre">lu_solve()</span></code></a>, so a <code class="docutils literal notranslate"><span class="pre">lu_solve</span></code> and a
+per-pattern factor cache with <a class="reference internal" href="sparsax.lu_solve.html#sparsax.lu_solve" title="sparsax.lu_solve (Python function) — Solve A x = b for a general (non-symmetric) sparse A via KLU."><code class="xref py py-func docutils literal notranslate"><span class="pre">lu_solve()</span></code></a>, so a <code class="docutils literal notranslate"><span class="pre">lu_solve</span></code> and a
 <code class="docutils literal notranslate"><span class="pre">lu_logdet</span></code> with identical values factorize only once.</p>
-<p>Not differentiable (the non-symmetric logdet gradient is the full selected
-inverse, which KLU does not expose). Use <a class="reference internal" href="sparsax.logdet.html#sparsax.logdet" title="sparsax.logdet (Python function) — Log-determinant of a symmetric positive definite sparse matrix."><code class="xref py py-func docutils literal notranslate"><span class="pre">logdet()</span></code></a> for symmetric <code class="docutils literal notranslate"><span class="pre">A</span></code>
-when a gradient is needed.</p>
+<p>Not differentiable: the gradient is a selected inverse, which KLU does not
+expose. When you need it, <code class="docutils literal notranslate"><span class="pre">0.5</span> <span class="pre">*</span> <span class="pre">logdet</span></code> of <code class="docutils literal notranslate"><span class="pre">A'A</span></code> is the same number and is
+differentiable; the README’s “The gradient of an LU log-determinant” has the code.
+For symmetric positive definite <code class="docutils literal notranslate"><span class="pre">A</span></code> use <a class="reference internal" href="sparsax.logdet.html#sparsax.logdet" title="sparsax.logdet (Python function) — Log-determinant of a symmetric positive definite sparse matrix."><code class="xref py py-func docutils literal notranslate"><span class="pre">logdet()</span></code></a> itself.</p>
 <dl class="field-list simple">
 <dt class="field-odd" id="sparsax.lu_logdet-parameters">Parameters<span class="colon">:</span><a class="headerlink" href="#sparsax.lu_logdet-parameters" title="Permalink to this headline">¶</a></dt>
 <dd class="field-odd"><dl class="simple api-field highlight">
@@ -1648,7 +1673,7 @@ upper-triangle folding, unlike <a class="reference internal" href="sparsax.logde
     <script id="__config" type="application/json">{"base": "..", "features": ["navigation.sections", "navigation.top", "search.share", "search.suggest", "toc.follow", "toc.sticky", "content.code.copy", "content.action.edit"], "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike", "staticVersions": null, "versionPath": "https://knaaptime.github.io/sparsax/versions.json"}}</script>
     
       
-        <script src="../_static/sphinx_immaterial_theme.32136f45f91ae6956.min.js?v=a7a9472a"></script>
+        <script src="../_static/sphinx_immaterial_theme.ce3f826234c1e494c.min.js?v=6917d573"></script>
         <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
         <script src="../_static/copybutton.js?v=f281be69"></script>
     
